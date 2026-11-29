@@ -1064,6 +1064,10 @@ CLAIMS += (
     Claim("softmax_pair_period", r"L_k\^\\star=(\d+)\\pi/\\theta_k"),
     Claim("softmax_norms", r"\\ell_(\d)"),
     Claim("softmax_score_scale", r"\$(\d+)/\\sqrt d\$"),
+    # The matrix decomposition's degrees-of-freedom count.  The paper writes
+    # the formula; the artifact says what 2n+1 evaluates to on each checkpoint.
+    Claim("qk_dof", r"at most \$2\\half\+(\d+)\$ degrees of freedom"),
+    Claim("qk_tail_rank", r"tail has rank at most \$d-(\d)\\half\$"),
     Claim(
         "softmax_heads",
         r"Across all \$(\d+)\$ heads of the three checkpoints",

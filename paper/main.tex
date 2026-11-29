@@ -272,18 +272,20 @@ For any two keys $n,n'$ the log-normaliser cancels:
 The right-hand side is additive in the same features as the score, so
 \emph{relative} attribution --- which key a query prefers, and by how much in
 log-odds --- is exact without any approximation. Equivalently, the odds ratio
-factorises over pairs,
-$a_n/a_{n'} = \prod_k \exp(\Delta_{k,nn'})$, with
-$\Delta_{k,nn'} = (c_k(\delta_n)-c_k(\delta_{n'}))/\sqrt d$. What the softmax
-destroys is the \emph{absolute} weight, which differs from the score by one
-query-level scalar $\log Z$, and the attention \emph{output}, which multiplies
-the weights by values. The softmax is $1/2$-Lipschitz in $\ell_2$ (the
+factorises over feature pairs,
+$a_n/a_{n'} = \prod_{ij}\exp(\Delta_{ij,nn'})$, with
+$\Delta_{ij,nn'} = f_ig_j\,(A_{ij}(\delta_n)-A_{ij}(\delta_{n'}))/\sqrt d$; the
+unrotated channels contribute the same constant to both scores and cancel.
+What the softmax destroys is the \emph{absolute} log-weight, which is the scaled
+score minus one query-level scalar $\log Z$; the weight itself is the
+exponential of that difference. The softmax is $1/2$-Lipschitz in $\ell_2$ (the
 $1/\sqrt d$ scale only shrinks that constant), so score error is not amplified
 in Euclidean norm; what can grow is the $\ell_1$ mass and the argmax set, which
 is what Appendix~\ref{app:attention} measures.
 
-For one rotary pair, with $c_k(\delta)=\rho_k\cos(\theta_k\delta-\psi_k)$,
-the positional part of the log-odds has a closed form,
+For one rotary pair, with $m_k(\delta)=\rho_k\cos(\theta_k\delta-\psi_k)$ the
+pair's contribution to the score, the positional part of the log-odds has a
+closed form,
 \begin{equation}
   \Delta_k(\delta,\delta') \;=\; -\frac{2\rho_k}{\sqrt d}
   \sin\!\Bigl(\theta_k\frac{\delta+\delta'}{2}-\psi_k\Bigr)
@@ -1424,6 +1426,33 @@ and the score is $s(\delta) = \sum_{k < \half} c_k(\delta)$. The two
 coefficients are therefore fixed by the content vectors alone, and the whole of
 the $\delta$-dependence sits in the single angle $\D$.
 
+The same identity has a matrix form, and the matrix form is what bounds how
+complicated a head's distance profile can be. With $W_Q,W_K$ the head's
+projections, $P_k$ the projector on the two channels of pair $k$,
+$P_{\mathrm{tail}}$ the projector on the unrotated channels, and $J$ the
+quarter-turn on a pair,
+\begin{equation}
+  \begin{split}
+  W_Q^{\!\top}\R_\delta W_K
+  &= W_Q^{\!\top}P_{\mathrm{tail}}W_K
+  + \sum_{k<\half}\Bigl[\cos\D\,C_k + \sin\D\,S_k\Bigr],\\
+  C_k &= W_Q^{\!\top}P_kW_K,\qquad S_k = W_Q^{\!\top}P_kJW_K .
+  \end{split}
+  \label{eq:qk}
+\end{equation}
+Each $C_k$ and $S_k$ has rank at most two, because it factors through the two
+rows $P_k$ keeps, and the tail has rank at most $d-2\half$. The scalar closed
+form is the shadow of Equation~\ref{eq:qk} on one query and one key:
+$q^{\!\top}C_kk=\Ak$ and $q^{\!\top}S_kk=\Bk$. Two consequences are exact.
+First, the score profile $\delta\mapsto s(\delta)$ is a trigonometric polynomial
+with at most $\half$ frequencies plus a constant, so it has at most
+$2\half+1$ degrees of freedom rather than one per distance. Second, evaluation
+at fewer distinct distances than that has a nontrivial kernel: a nonzero
+profile can vanish on every measured distance. The window is therefore the unit
+of measurement in a stronger sense than Section~\ref{sec:worth} needs --- a grid
+exhibits the profile, it does not determine it --- and the rate this paper
+reports is always a rate on a named grid.
+
 A concrete instance makes this visible. The amplitude $\Rk$ of the fastest rotary
 pair, $k = 0$, takes the single value $0.9526294617807264$ at every one of the
 $54$ distances and under both \rope\ and \yarn\ --- one value, not fifty-four. A
@@ -2233,8 +2262,8 @@ directions. We report both and do not claim that one predicts the other.
 alone; the base bucket and the query-feature terms are separate scalars and are
 not part of the matrix. It covers one input, $8$ content pairs per head and
 one checkpoint, so the layer profile describes that checkpoint, not a
-population. And it stops at the score: the softmax is a second obstruction, so
-nothing here is a claim about attention patterns.
+population. And it stops at the score: the softmax is a second obstruction for
+absolute weights, so nothing here is a claim about attention patterns.
 
 \section{The attention-level cost, in full}
 \label{app:attention}

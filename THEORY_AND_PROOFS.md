@@ -100,6 +100,51 @@ which oscillates through the full range. `B_k = 0` is therefore **not** a
 position-blind case. The threshold used in `real_model.BLIND_RATIO` is a
 separate, explicitly approximate convention.
 
+### 2.1 The matrix form, and why a grid does not determine the profile
+
+The per-pair closed form is the scalar shadow of an exact matrix identity. Let
+`W_Q, W_K` be one head's projections (`d x hidden`), `r = 2n` the rotary width,
+`P_k` the projector on the two channels `(k, k+n)`, `P_tail` the projector on
+the unrotated channels, and `J` the quarter-turn `J(x1, x2) = (-x2, x1)`. Then
+
+```text
+W_Q^T R_delta W_K
+  = W_Q^T P_tail W_K
+  + sum_{k<n} [ cos(delta theta_k) C_k + sin(delta theta_k) S_k ]
+
+C_k    = W_Q^T P_k W_K
+S_k    = W_Q^T P_k J W_K
+```
+
+**Proposition 2.1 (rank-two coefficients).** Every `C_k` and `S_k` has rank at
+most two, and `C_tail = W_Q^T P_tail W_K` has rank at most `d - r`.
+
+**Proof.** `P_k` keeps two rows, so `P_k W_Q` and `P_k W_K` have rank at most
+two; `C_k = (P_k W_Q)^T (P_k W_K)` and `S_k = (P_k W_Q)^T (P_k J W_K)` factor
+through them. `P_tail` keeps `d - r` rows. QED.
+
+**Corollary 2.2 (degrees of freedom).** For fixed content, the profile
+`g(delta) = q^T W_Q^T R_delta W_K k` is a trigonometric polynomial with at most
+`n` frequencies plus a constant. When the frequencies are distinct and positive,
+`V = span{1, cos(theta_k delta), sin(theta_k delta)}_{k<n}` has dimension
+`2n + 1`, so `g` has at most `2n + 1` degrees of freedom.
+
+**Corollary 2.3 (a grid below `2n+1` cannot determine the profile).** Evaluation
+at `M` distinct distances is a linear map `V -> R^M`. When `M < 2n + 1` it has a
+nontrivial kernel: there is a nonzero profile in `V` that vanishes at every
+measured distance. At least `2n + 1` distinct distances are necessary to
+determine the profile.
+
+**What this does and does not say.** It does not weaken the window law: the law
+is about the best constant surrogate over a window, and that object is defined
+for every window regardless of how many samples one takes. It does say that a
+sparse grid is a measurement of the profile, not a reconstruction of it, which
+is why every rate in the paper is reported on a named grid. For the three
+baseline checkpoints the degrees of freedom are 17 (Pythia, 8 pairs) and 65
+(Llama and SmolLM, 32 pairs); `results/qk_decomposition.json` records the exact
+residuals, the rank bound on 558 heads, and the kernel of the 4-distance
+evaluation.
+
 ## 3. Exact additive attribution
 
 Let the query be a non-negative combination of feature directions,
@@ -495,7 +540,10 @@ everywhere:
 1. **Log-odds are additive.** For any two keys `j, k`,
    `log(a_j / a_k) = (s_j - s_k) / sqrt(d)`: the log-normaliser cancels, so the
    relative attribution is a sum over the same rotary pairs as the score. The
-   odds ratio factorises, `a_j / a_k = prod_p exp(c_{j,p} - c_{k,p})`.
+   odds ratio factorises,
+   `a_j / a_k = prod_{p,q} exp(f_p g_q (A_{pq}(d_j) - A_{pq}(d_k)) / sqrt(d))`,
+   and the unrotated channels cancel because they enter both scores as the same
+   constant.
 2. **The positional contrast is closed-form.** For one pair with
    `c(d) = rho cos(theta d - psi)`, two placements of the same key content give
    `Delta(d_j, d_k) = -2 rho sin(theta (d_j + d_k)/2 - psi) sin(theta (d_j - d_k)/2)`.
