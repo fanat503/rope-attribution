@@ -2,8 +2,33 @@
   "schema": "rope_attribution/model_registry/v1",
   "campaign": {
     "seed": 20260906,
-    "windows": [8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096],
-    "distance_grid": [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096],
+    "windows": [
+      8,
+      16,
+      32,
+      64,
+      128,
+      256,
+      512,
+      1024,
+      2048,
+      4096
+    ],
+    "distance_grid": [
+      1,
+      2,
+      4,
+      8,
+      16,
+      32,
+      64,
+      128,
+      256,
+      512,
+      1024,
+      2048,
+      4096
+    ],
     "max_tokens": 512,
     "prompts": "rope_attribution.real_model.DEFAULT_PROMPTS",
     "note": "Pre-registered before any new checkpoint was measured. Changing any field is a new campaign version, not an edit."
@@ -131,22 +156,29 @@
       "gated": "manual",
       "adapter": "gemma3",
       "hardware": "tpu",
-      "status": "blocked-adapter",
+      "status": "blocked-gated",
       "expected": {
-        "model_type": "gemma3",
+        "model_type": "gemma3_text",
         "hidden_size": 2560,
         "num_hidden_layers": 34,
         "num_attention_heads": 8,
         "num_key_value_heads": 4,
         "head_dim": 256,
-        "rope_theta": 1000000.0,
-        "rope_local_base_freq": 10000.0,
         "partial_rotary_factor": 1.0,
         "qk_norm": true,
         "sliding_window": 1024,
-        "sliding_window_pattern": 6
+        "sliding_window_pattern": 6,
+        "rope_theta": null,
+        "rope_theta_by_type": {
+          "sliding_attention": 10000.0,
+          "full_attention": 1000000.0
+        },
+        "rope_type_by_type": {
+          "sliding_attention": "default",
+          "full_attention": "linear"
+        }
       },
-      "notes": "Nested text_config, dual RoPE bases, linear rope scaling 8.0, QK-norm. The flat adapter refuses it; the gemma3 adapter is the remaining code gap."
+      "notes": "Text tower extracted by gemma3.py; per-layer ladders and QK-norm are supported. License still manual."
     },
     {
       "id": "Qwen/Qwen3-8B-Base",
@@ -204,7 +236,7 @@
       "gated": false,
       "adapter": "own",
       "hardware": "tpu",
-      "status": "blocked-adapter",
+      "status": "blocked-checkpoint",
       "expected": {
         "model_type": "own",
         "hidden_size": 1024,
@@ -216,7 +248,8 @@
         "partial_rotary_factor": 1.0,
         "qk_norm": false
       },
-      "notes": "train.py preset train_303m, ctx 1024, one seed. Not a public checkpoint; the trajectory is the point."
+      "notes": "train.py preset train_303m, ctx 1024, one seed. Loader ready; the checkpoint is produced by the TPU run.",
+      "checkpoint": "checkpoints/train_303m.pt"
     }
   ]
 }

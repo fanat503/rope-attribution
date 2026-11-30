@@ -350,10 +350,29 @@ class Loaded:
     model: Any
     tokenizer: Any
     revision: str | None = None
+    #: Optional capture override.  A local checkpoint whose forward signature is
+    #: not the Hugging Face one supplies its own ``(text, max_tokens) ->
+    #: HeadVectors`` callable; ``collect`` dispatches to it, so the measurement
+    #: functions never need to know which forward convention produced the
+    #: vectors.
+    collect: Any = None
 
     @property
     def config(self) -> Any:
         return self.model.config
+
+
+def collect(
+    loaded: Loaded,
+    text: str,
+    max_tokens: int | None = None,
+) -> HeadVectors:
+    """Capture one text with the loader's own path, or the HF adapter."""
+    if loaded.collect is not None:
+        return loaded.collect(text, max_tokens=max_tokens)
+    return collect_head_vectors(
+        loaded.model, loaded.tokenizer, text, max_tokens=max_tokens
+    )
 
 
 def load_model(
@@ -361,6 +380,8 @@ def load_model(
     seed: int = DEFAULT_SEED,
     *,
     revision: str | None = None,
+    dtype: str = "float32",
+    device: str = "cpu",
 ) -> Loaded:
     """Load ``model_id`` on CPU in float32 with eager attention.
 
@@ -368,6 +389,12 @@ def load_model(
     post-softmax attention probabilities, which the fused kernels do not return.
     float32 rather than each checkpoint's native dtype because the residuals
     being checked live near 1e-15 and bfloat16 has an epsilon near 8e-3.
+
+    ``dtype`` and ``device`` are for checkpoints too large for one CPU in
+    float32 (an 8B model is ~32 GB in float32 and ~16 GB in bfloat16).  A
+    bfloat16 run answers the law question, whose errors are O(1), not the
+    exactness question, whose errors are O(1e-13); the artifact records the
+    dtype so the two are never confused.
 
     When ``revision`` is a Hub commit, every fetch is pinned to it and the
     resolved ``config._commit_hash`` must agree; a checkpoint that moved under
@@ -378,6 +405,12 @@ def load_model(
     if not TRANSFORMERS_AVAILABLE:
         raise RuntimeError(
             "transformers is not installed; see real_model_requirements.txt"
+        )
+    torch_dtype = getattr(torch, str(dtype), None)
+    if not isinstance(torch_dtype, torch.dtype):
+        raise ValueError(
+            f"dtype {dtype!r} is not a torch dtype; use 'float32', 'bfloat16' "
+            "or 'float16'"
         )
 
     torch.set_num_threads(NUM_THREADS)
@@ -394,8 +427,10 @@ def load_model(
         raise NotImplementedError(f"{model_id}: {reason}")
     tokenizer = AutoTokenizer.from_pretrained(model_id, **pin)
     model = AutoModelForCausalLM.from_pretrained(
-        model_id, attn_implementation="eager", dtype=torch.float32, **pin
+        model_id, attn_implementation="eager", dtype=torch_dtype, **pin
     )
+    if device != "cpu":
+        model.to(device)
     model.eval()
     for prm in model.parameters():
         prm.requires_grad_(False)
@@ -566,11 +601,115 @@ def find_rotary(model: Any) -> Any:
     Read from the live model rather than recomputed from the config, so the
     validation compares this repository's ladder against the buffer the
     checkpoint actually built - the strongest form of the check available.
+
+    A checkpoint with more than one rotary geometry stores one buffer per layer
+    type (``full_attention_inv_freq``, ``sliding_attention_inv_freq``) instead of
+    a single ``inv_freq``.  Such a module is still the rotary module; the
+    per-type buffers are read by :func:`layer_frequencies`.
     """
     for _, mod in model.named_modules():
-        if type(mod).__name__.endswith("RotaryEmbedding") and hasattr(mod, "inv_freq"):
+        if not type(mod).__name__.endswith("RotaryEmbedding"):
+            continue
+        if hasattr(mod, "inv_freq"):
+            return mod
+        layer_types = getattr(mod, "layer_types", None) or ()
+        if any(hasattr(mod, f"{name}_inv_freq") for name in layer_types):
             return mod
     return None
+
+
+def layer_frequencies(model: Any, head_dim: int) -> np.ndarray | None:
+    """The per-layer frequency ladder, or ``None`` for a single-ladder model.
+
+    Gemma 3 rotates sliding-attention layers at one base and full-attention
+    layers at another, with a linear position scale on the full-attention
+    ladder.  Both are still plain rotations; only the ladder changes, so the
+    window law applies layer by layer with that layer's ``theta``.  Reading the
+    buffers the checkpoint built keeps this honest even if the config's naming
+    changes.
+    """
+    rot = find_rotary(model)
+    if rot is None or hasattr(rot, "inv_freq"):
+        return None
+    cfg = getattr(model, "config", None)
+    layer_types = _config_field(cfg, "layer_types", None)
+    if not layer_types:
+        raise RuntimeError(
+            "rotary module stores per-type ladders but the config has no "
+            "layer_types, so the ladder for each layer cannot be identified"
+        )
+    rp = _config_field(cfg, "rope_parameters", None) or {}
+    partial = 1.0
+    if not any(isinstance(value, dict) for value in rp.values()):
+        partial = float(rp.get("partial_rotary_factor", 1.0))
+    elif any(
+        isinstance(value, dict) and float(value.get("partial_rotary_factor", 1.0)) != 1.0
+        for value in rp.values()
+    ):
+        raise NotImplementedError(
+            "per-layer-type partial rotation is not supported: the capture "
+            "cannot tell which channels each layer rotates"
+        )
+    rope_dim = int(head_dim * partial)
+    return _rotary_layer_ladders(rot, layer_types, rope_dim)
+
+
+def _rotary_layer_ladders(rot: Any, layer_types: Sequence[str], rope_dim: int) -> np.ndarray:
+    """Read one ladder per layer type from a live rotary module."""
+    rows = []
+    for index, layer_type in enumerate(layer_types):
+        buffer = getattr(rot, f"{layer_type}_inv_freq", None)
+        if buffer is None:
+            raise RuntimeError(
+                f"layer {index} is {layer_type!r} but the rotary module has no "
+                f"{layer_type}_inv_freq buffer"
+            )
+        values = _as_numpy(buffer)
+        if values.size * 2 != int(rope_dim):
+            raise RuntimeError(
+                f"{layer_type} ladder has {values.size} pairs, expected "
+                f"rope_dim/2 = {int(rope_dim) // 2}"
+            )
+        rows.append(values)
+    return np.stack(rows, axis=0)
+
+
+def config_layer_frequencies(config: Any, rope_dim: int) -> np.ndarray | None:
+    """Rebuild the per-layer ladder from the config alone.
+
+    The config-side twin of :func:`layer_frequencies`, used by
+    :func:`validate_config` to compare what the checkpoint built against what
+    the declared geometry implies.  Only ``default`` and ``linear`` scaling are
+    implemented: both leave a pure rotation, which is the regime the law is
+    about.  Anything else (dynamic, YaRN, Llama-3 frequency factors) changes
+    the rotation with position and is refused rather than approximated.
+    """
+    rp = _config_field(config, "rope_parameters", None) or {}
+    if not any(isinstance(value, dict) for value in rp.values()):
+        return None
+    layer_types = _config_field(config, "layer_types", None)
+    if not layer_types:
+        raise RuntimeError("per-type rope_parameters without layer_types")
+    rows = []
+    for layer_type in layer_types:
+        block = rp.get(layer_type)
+        if not isinstance(block, dict):
+            raise RuntimeError(f"rope_parameters has no block for {layer_type!r}")
+        rope_type = str(block.get("rope_type", "default"))
+        if rope_type not in ("default", "linear"):
+            raise NotImplementedError(
+                f"{layer_type}: rope_type {rope_type!r} is not a pure rotation; "
+                "only 'default' and 'linear' are measurable"
+            )
+        theta = float(block.get("rope_theta", 10000.0))
+        values = inv_freq(rope_dim, theta)
+        if rope_type == "linear":
+            factor = float(block.get("factor", 1.0))
+            if factor <= 0:
+                raise ValueError(f"{layer_type}: linear factor must be positive")
+            values = values / factor
+        rows.append(values)
+    return np.stack(rows, axis=0)
 
 
 def _as_numpy(t: Any) -> np.ndarray:
@@ -634,6 +773,13 @@ class HeadVectors:
     n_kv_heads: int | None = None
     n_kv_groups: int | None = None
     qk_norm: bool = False
+    #: Per-layer frequency ladders, ``(n_layers, head_dim // 2)``, when the
+    #: checkpoint does not use one ladder for the whole network.  Gemma 3 is the
+    #: case: sliding layers rotate at 10k and full-attention layers at 1M with a
+    #: linear position scale, so a single theta would misdescribe half the
+    #: layers.  ``None`` means the flat ladder from the config applies to every
+    #: layer.
+    freqs: np.ndarray | None = None
 
     @property
     def n_tokens(self) -> int:
@@ -765,6 +911,11 @@ def collect_head_vectors(
         ids = ids[:, :max_tokens]
     if ids.shape[0] != 1:
         raise ValueError("expected a single sequence, got batch size != 1")
+    try:
+        device = next(model.parameters()).device
+    except StopIteration:  # pragma: no cover - a model with no parameters
+        device = torch.device("cpu")
+    ids = ids.to(device)
 
     with _captured_inputs(attns) as store, torch.no_grad():
         model(input_ids=ids, use_cache=False)
@@ -805,12 +956,14 @@ def collect_head_vectors(
                 nh,
                 None if n_kv_first is None else (n_kv_first, groups_first),
             )
-            qs.append(q.view(1, t, nh, hd).transpose(1, 2))
-            ks.append(k.view(1, t, nh, hd).transpose(1, 2))
+            qs.append(q.view(1, t, nh, hd).transpose(1, 2).detach().cpu().numpy())
+            ks.append(k.view(1, t, nh, hd).transpose(1, 2).detach().cpu().numpy())
 
+    q_hat = np.concatenate(qs, axis=0)
+    k_hat = np.concatenate(ks, axis=0)
     return HeadVectors(
-        q_hat=np.concatenate(qs, axis=0),
-        k_hat=np.concatenate(ks, axis=0),
+        q_hat=q_hat,
+        k_hat=k_hat,
         head_dim=hd,
         n_layers=len(attns),
         n_heads=nh,
@@ -819,6 +972,7 @@ def collect_head_vectors(
         qk_norm=any(
             hasattr(attn, "q_norm") or hasattr(attn, "k_norm") for attn in attns
         ),
+        freqs=layer_frequencies(model, hd),
     )
 
 
@@ -873,10 +1027,28 @@ def unsupported_architecture(config: Any) -> str | None:
         isinstance(value, dict) for value in rope.values()
     ):
         families = ", ".join(sorted(str(name) for name in rope))
-        facts.append(
-            "rope_parameters is keyed per layer type "
-            f"({families}) rather than one flat ladder"
-        )
+        unsupported = []
+        for name, block in rope.items():
+            if not isinstance(block, dict):
+                unsupported.append(f"{name} is not an object")
+                continue
+            rope_type = str(block.get("rope_type", "default"))
+            if rope_type not in ("default", "linear"):
+                unsupported.append(f"{name} uses rope_type {rope_type!r}")
+            if float(block.get("partial_rotary_factor", 1.0)) != 1.0:
+                unsupported.append(f"{name} rotates only part of the head")
+        if unsupported:
+            facts.append(
+                "rope_parameters is keyed per layer type "
+                f"({families}) and is not a pure rotation: "
+                + "; ".join(unsupported)
+            )
+        elif not _config_field(tower, "layer_types", None):
+            facts.append(
+                "rope_parameters is keyed per layer type "
+                f"({families}) but the config has no layer_types, so the "
+                "ladder for each layer cannot be identified"
+            )
     head_dim = _config_field(tower, "head_dim", None)
     global_head_dim = _config_field(tower, "global_head_dim", None)
     if (
@@ -904,6 +1076,101 @@ def unsupported_architecture(config: Any) -> str | None:
         "ladder and one freshly projected key per layer, so running it here "
         "would describe tensors the model does not use."
     )
+
+
+def _validate_per_layer(
+    cfg: Any,
+    head_dim: int,
+    rp: dict,
+    rot: Any,
+) -> dict:
+    """Validate a checkpoint whose rotary ladder changes by layer type.
+
+    Gemma 3 is the concrete case: sliding layers use a 10k base and
+    full-attention layers a 1M base with a linear factor of 8.  The config-side
+    ladder is rebuilt per layer and compared against the buffers the checkpoint
+    built, so a checkpoint whose per-type parameters were not the ones the
+    registry describes is refused before any measurement.
+    """
+    layer_types = list(getattr(cfg, "layer_types", None) or [])
+    if not layer_types:
+        raise RuntimeError("per-type rope_parameters without layer_types")
+    for layer_type, block in rp.items():
+        if not isinstance(block, dict):
+            raise RuntimeError(f"rope_parameters[{layer_type!r}] is not an object")
+        if float(block.get("partial_rotary_factor", 1.0)) != 1.0:
+            raise NotImplementedError(
+                f"{layer_type}: partial rotation inside a per-type ladder is "
+                "not supported; the capture cannot tell which channels rotate"
+            )
+    partial = 1.0
+    rope_dim = int(head_dim * partial)
+    ours = config_layer_frequencies(cfg, rope_dim)
+    assert ours is not None
+    n_embd = int(getattr(cfg, "hidden_size", getattr(cfg, "n_embd", 0)))
+    n_head = n_heads_of(None, cfg)
+    out: dict[str, Any] = {
+        "model_type": str(getattr(cfg, "model_type", "")),
+        "n_embd": n_embd,
+        "n_head": n_head,
+        "n_layer": len(layer_types),
+        "max_position_embeddings": int(getattr(cfg, "max_position_embeddings", 0)),
+        "head_dim": head_dim,
+        "rope_theta_declared": None,
+        "rope_theta_by_type": {
+            name: float(block.get("rope_theta", 10000.0))
+            for name, block in rp.items()
+        },
+        "rope_type_by_type": {
+            name: str(block.get("rope_type", "default"))
+            for name, block in rp.items()
+        },
+        "partial_rotary_factor_declared": partial,
+        "rope_type_declared": "per_layer",
+        "rope_dim": rope_dim,
+        "rotated_fraction_of_head": (rope_dim / head_dim) if head_dim else 0.0,
+        "rotary_pairs_per_head": int(ours.shape[1]),
+        "our_inv_freq_len": int(ours.shape[1]),
+        "our_inv_freq_head": ours[0].tolist(),
+        "layer_types": layer_types,
+        "per_layer_ladders": True,
+        "checkpoint_inv_freq_found": rot is not None,
+    }
+    if rot is None:
+        out["config_matches_checkpoint"] = None
+        out["note"] = "no rotary module found: this checkpoint does not use RoPE"
+        return out
+
+    theirs = _rotary_layer_ladders(rot, layer_types, rope_dim)
+    first_buffer = getattr(rot, f"{layer_types[0]}_inv_freq")
+    out["checkpoint_inv_freq_len"] = int(theirs.shape[1])
+    out["checkpoint_inv_freq_dtype"] = str(first_buffer.dtype)
+    out["checkpoint_inv_freq_head"] = theirs[0].tolist()
+    diff = np.abs(theirs - ours)
+    out["max_abs_diff"] = float(diff.max())
+    out["max_abs_diff_by_layer"] = [float(v) for v in diff.max(axis=1)]
+    out["max_rel_diff"] = float(
+        (diff / np.maximum(np.abs(theirs), np.finfo(np.float64).tiny)).max()
+    )
+    out["lengths_agree"] = True
+    eps = float(np.finfo(_np_dtype(first_buffer.dtype)).eps)
+    out["storage_dtype_eps"] = eps
+    out["within_storage_eps"] = bool(out["max_abs_diff"] <= 8.0 * eps)
+    out["config_matches_checkpoint"] = bool(out["within_storage_eps"])
+    out["note"] = (
+        "Per-layer rotary ladders: "
+        + ", ".join(
+            f"{name}={float(block.get('rope_theta', 10000.0)):g}"
+            + (
+                f"/{float(block['factor']):g}"
+                if str(block.get("rope_type", "default")) == "linear"
+                else ""
+            )
+            for name, block in rp.items()
+        )
+        + f". Each layer is measured with its own {ours.shape[1]}-pair ladder."
+    )
+    return out
 
 
 def validate_config(model: Any) -> dict:
@@ -935,9 +1202,12 @@ def validate_config(model: Any) -> dict:
         head_dim = head_dim_of(attns[0], cfg)
         rope_dim = int(head_dim * partial)
 
+    rot = find_rotary(model)
+    if any(isinstance(value, dict) for value in rp.values()):
+        return _validate_per_layer(cfg, head_dim, rp, rot)
+
     ours = inv_freq(rope_dim, theta)
 
-    rot = find_rotary(model)
     out: dict[str, Any] = {
         "model_type": str(getattr(cfg, "model_type", "")),
         "n_embd": n_embd,

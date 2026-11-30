@@ -1,0 +1,190 @@
+"""TPU extraction: capture, manifest, resume, and the extracted loader.
+
+The XLA path itself needs a TPU, so these tests exercise the parts that decide
+whether the XLA run is trustworthy: the layer hook stores the same tensor the
+live adapter measures, the manifest binds prompts and ladders by hash, a
+resumed run does not re-capture, and a tampered chunk is refused.
+
+Mutation verdicts
+-----------------
+* ``test_extracted_vectors_equal_the_live_capture`` fails if the hook stores
+  the rotated tensor, a transposed head axis, or a pre-QK-norm tensor.
+* ``test_resume_reuses_every_chunk`` fails if the resume key or the hash check
+  is wrong, because every chunk is rewritten and the hash count changes.
+* ``test_a_tampered_chunk_is_refused`` fails if ``load_chunk`` trusts the path
+  without checking the recorded hash.
+* ``test_per_layer_ladders_survive_the_round_trip`` fails if Gemma 3's two
+  ladders collapse to one in the manifest or in the extracted shim.
+"""
+
+from __future__ import annotations
+
+import json
+
+import numpy as np
+import pytest
+import torch
+from rope_attribution import real_model as RM
+from rope_attribution import tpu_extract as TX
+
+
+class StubTokenizer:
+    def __call__(self, text, return_tensors="pt"):
+        return {"input_ids": torch.tensor([[1, 2, 3, 4, 5]])}
+
+
+def _tiny_llama():
+    transformers = pytest.importorskip("transformers")
+    cfg = transformers.LlamaConfig(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        max_position_embeddings=32,
+    )
+    model = transformers.LlamaForCausalLM(cfg).eval()
+    return RM.Loaded("tiny/llama", model, StubTokenizer())
+
+
+def test_extracted_vectors_equal_the_live_capture(tmp_path) -> None:
+    loaded = _tiny_llama()
+    manifest = TX.extract_from_loaded(
+        loaded, ["hello", "world"], tmp_path, max_tokens=5
+    )
+    assert manifest["complete"] is True
+    assert len(manifest["chunks"]) == 4
+    live = RM.collect(loaded, "hello")
+    extracted = TX.extracted_loaded(tmp_path / "manifest.json")
+    replay = RM.collect(extracted, "hello")
+    assert np.array_equal(live.q_hat, replay.q_hat)
+    assert np.array_equal(live.k_hat, replay.k_hat)
+    assert live.freqs is None and replay.freqs is None
+
+
+def test_manifest_binds_prompts_and_ladders(tmp_path) -> None:
+    loaded = _tiny_llama()
+    manifest = TX.extract_from_loaded(loaded, ["hello"], tmp_path, max_tokens=5)
+    assert manifest["schema"] == TX.SCHEMA
+    assert manifest["prompt_sha256"] == [
+        TX._sha256_bytes(b"hello")
+    ]
+    assert len(manifest["freqs_by_layer"]) == manifest["n_layers"]
+    for chunk in manifest["chunks"]:
+        path = tmp_path / chunk["path"]
+        assert path.exists()
+        assert TX.sha256_file(path) == chunk["sha256"]
+    on_disk = json.loads((tmp_path / "manifest.json").read_text())
+    assert on_disk["complete"] is True
+
+
+def test_resume_reuses_every_chunk(tmp_path) -> None:
+    loaded = _tiny_llama()
+    first = TX.extract_from_loaded(loaded, ["hello"], tmp_path, max_tokens=5)
+    before = {row["path"]: row["sha256"] for row in first["chunks"]}
+    second = TX.extract_from_loaded(loaded, ["hello"], tmp_path, max_tokens=5)
+    after = {row["path"]: row["sha256"] for row in second["chunks"]}
+    assert before == after
+    assert second["complete"] is True
+
+
+def test_a_tampered_chunk_is_refused(tmp_path) -> None:
+    loaded = _tiny_llama()
+    manifest = TX.extract_from_loaded(loaded, ["hello"], tmp_path, max_tokens=5)
+    chunk = tmp_path / manifest["chunks"][0]["path"]
+    with chunk.open("ab") as handle:
+        handle.write(b"tampered")
+    with pytest.raises(RuntimeError, match="hash does not match"):
+        TX.load_chunk(manifest, 0, 0, root=tmp_path)
+
+
+def test_a_missing_chunk_is_re_extracted_on_resume(tmp_path) -> None:
+    loaded = _tiny_llama()
+    first = TX.extract_from_loaded(loaded, ["hello"], tmp_path, max_tokens=5)
+    missing = tmp_path / first["chunks"][0]["path"]
+    missing.unlink()
+    second = TX.extract_from_loaded(loaded, ["hello"], tmp_path, max_tokens=5)
+    assert second["complete"] is True
+    assert (tmp_path / first["chunks"][0]["path"]).exists()
+
+
+def test_resume_refuses_a_different_prompt_list(tmp_path) -> None:
+    loaded = _tiny_llama()
+    TX.extract_from_loaded(loaded, ["hello"], tmp_path, max_tokens=5)
+    with pytest.raises(RuntimeError, match="prompts changed"):
+        TX.extract_from_loaded(loaded, ["different"], tmp_path, max_tokens=5)
+
+
+def test_extracted_load_has_the_registry_shape(tmp_path) -> None:
+    loaded = _tiny_llama()
+    TX.extract_from_loaded(loaded, ["hello"], tmp_path, max_tokens=5)
+    extracted = TX.extracted_loaded(tmp_path / "manifest.json")
+    report = RM.validate_config(extracted.model)
+    assert report["config_matches_checkpoint"] is True
+    assert report["rope_dim"] == 8
+    facts = __import__(
+        "rope_attribution.law_campaign", fromlist=["config_facts"]
+    ).config_facts(extracted.model)
+    assert facts["model_type"] == "llama"
+    assert facts["head_dim"] == 8
+    assert facts["num_key_value_heads"] == 2
+
+
+def test_an_unknown_text_is_refused(tmp_path) -> None:
+    loaded = _tiny_llama()
+    TX.extract_from_loaded(loaded, ["hello"], tmp_path, max_tokens=5)
+    extracted = TX.extracted_loaded(tmp_path / "manifest.json")
+    with pytest.raises(KeyError, match="not part of the extraction"):
+        RM.collect(extracted, "another text")
+
+
+def test_per_layer_ladders_survive_the_round_trip(tmp_path) -> None:
+    transformers = pytest.importorskip("transformers")
+    cfg = transformers.Gemma3TextConfig(
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+        intermediate_size=128,
+        vocab_size=128,
+        sliding_window=8,
+        sliding_window_pattern=2,
+        rope_theta=1_000_000.0,
+        rope_local_base_freq=10_000.0,
+        rope_scaling={"rope_type": "linear", "factor": 8.0},
+    )
+    model = transformers.Gemma3ForCausalLM(cfg).eval()
+    loaded = RM.Loaded("tiny/gemma3", model, StubTokenizer())
+    manifest = TX.extract_from_loaded(loaded, ["hello"], tmp_path, max_tokens=5)
+    assert manifest["model_type"] == "gemma3_text"
+    assert manifest["layer_types"] == ["sliding_attention", "full_attention"]
+    assert len(manifest["freqs_by_layer"]) == 2
+    extracted = TX.extracted_loaded(tmp_path / "manifest.json")
+    assert RM.validate_config(extracted.model)["config_matches_checkpoint"] is True
+    assert np.allclose(extracted.model.rotary_emb.sliding_attention_inv_freq, manifest["freqs_by_layer"][0])
+
+
+def test_read_manifest_refuses_a_foreign_schema(tmp_path) -> None:
+    path = tmp_path / "manifest.json"
+    path.write_text(json.dumps({"schema": "other"}))
+    with pytest.raises(ValueError, match="schema"):
+        TX.read_manifest(path)
+
+
+def test_sharding_spec_is_explicit() -> None:
+    parameter = torch.zeros(4, 8)
+    assert TX.sharding_spec(parameter, "none") == (None, None)
+    assert TX.sharding_spec(parameter, "fsdp") == ("x", None)
+    with pytest.raises(NotImplementedError, match="column for q/k/v"):
+        TX.sharding_spec(parameter, "tp")
+    with pytest.raises(ValueError, match="shard mode"):
+        TX.sharding_spec(parameter, "auto")
+
+
+def test_backend_info_is_json_safe() -> None:
+    info = TX.backend_info()
+    assert info["backend"] in ("cpu", "xla")
+    json.dumps(info)

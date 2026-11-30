@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-
 from rope_attribution.experiments import pair_terms
 from rope_attribution.qk_decomposition import (
     evaluation_matrix,

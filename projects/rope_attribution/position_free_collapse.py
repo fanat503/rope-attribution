@@ -422,19 +422,30 @@ def measure_model(
     if not cfgv["checkpoint_inv_freq_found"]:
         raise RuntimeError(f"{model_id} has no rotary module, so it has no rotary pairs")
     rope_dim = int(cfgv["rope_dim"])
-    theta = float(cfgv["rope_theta_declared"])
-    freqs = inv_freq(rope_dim, theta)
+    theta = cfgv["rope_theta_declared"]
+    flat_freqs = inv_freq(rope_dim, float(theta)) if theta is not None else None
 
     parts: list[dict[str, np.ndarray]] = []
     n_heads = 0
+    reference_freqs = flat_freqs
+    ladders = None
     for i, text in enumerate(prompts):
-        hv = RM.collect_head_vectors(loaded.model, loaded.tokenizer, text)
+        hv = RM.collect(loaded, text)
         n_heads = max(n_heads, hv.n_heads)
+        if hv.freqs is not None and ladders is None:
+            ladders = [[float(v) for v in row] for row in hv.freqs]
         for layer in range(hv.n_layers):
+            layer_freqs = hv.freqs[layer] if hv.freqs is not None else flat_freqs
+            if layer_freqs is None:
+                raise RuntimeError(
+                    f"{model_id}: no frequency ladder for layer {layer}"
+                )
+            if reference_freqs is None:
+                reference_freqs = layer_freqs
             for head in range(hv.n_heads):
                 parts.append(
                     measure_head(
-                        hv, freqs, rope_dim, windows, n_pairs,
+                        hv, layer_freqs, rope_dim, windows, n_pairs,
                         np.random.default_rng(seed + i * 1000 + layer * 31 + head),
                         layer, head,
                     )
@@ -445,6 +456,9 @@ def measure_model(
     }
     if table["x"].size == 0:
         raise ValueError(f"{model_id}: no pair produced a defined profile")
+    freqs = reference_freqs
+    if freqs is None:  # pragma: no cover - guarded inside the loop
+        raise RuntimeError(f"{model_id}: no frequency ladder")
     return {
         "model_id": model_id,
         "rope_dim": rope_dim,
@@ -456,6 +470,7 @@ def measure_model(
         "window_lo": WINDOW_LO,
         "score_samples": SCORE_SAMPLES,
         "freqs": [float(t) for t in freqs],
+        "freqs_by_layer": ladders,
         "threshold_span_per_pair": [threshold_span(float(t)) for t in freqs],
         "threshold": _threshold_table(freqs, windows),
         "by_window": _window_table(table, windows),

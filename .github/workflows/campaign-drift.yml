@@ -1,0 +1,85 @@
+name: Campaign drift
+
+# The per-push CI job does not download checkpoints: it is fast, CPU-only and
+# runs on every commit.  This job is the opposite, by design.  It re-measures
+# the three baseline checkpoints from scratch and asks whether the committed
+# artifact still reproduces.  That is the check behind every number in the
+# paper's model table, and it needs ~1.5 GB of weights and tens of minutes, so
+# it runs weekly and on demand rather than on every push.
+#
+# If this job goes red, do not regenerate the artifact to make it green.  The
+# failure means either the code or a pinned checkpoint changed under a
+# published number; read `scripts/check_campaign_drift.py` and
+# `docs/LAW_CAMPAIGN.md` before touching `results/law_campaign.json`.
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Monday 04:17 UTC.  A fixed, odd minute keeps it off the top-of-hour rush.
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  reproduce-baselines:
+    name: re-measure the three baselines
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The artifact records the commit, and the runner refuses a dirty
+          # tree's provenance; a shallow clone is enough for that.
+          fetch-depth: 1
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+          cache-dependency-path: real_model_requirements.txt
+
+      - name: Cache the pinned checkpoints
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-baselines-${{ hashFiles('configs/models.json') }}
+          restore-keys: |
+            hf-baselines-
+
+      - name: Install CPU torch and the model stack
+        run: |
+          python -m pip install --upgrade pip
+          # CPU wheel from the PyTorch index, as real_model_requirements.txt
+          # documents.  The default PyPI wheel drags in CUDA libraries this
+          # job cannot use.
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install -r real_model_requirements.txt
+          python -m pip install -e .
+
+      - name: Re-measure the baselines
+        env:
+          # The campaign sets these itself, but the downloaded BLAS libraries
+          # read the environment before the package does.  One thread is also
+          # what the committed artifact used, so the reductions are comparable.
+          OMP_NUM_THREADS: "1"
+          MKL_NUM_THREADS: "1"
+          TOKENIZERS_PARALLELISM: "false"
+        run: |
+          python -m rope_attribution.law_campaign \
+            --out .tmp/law_campaign.fresh.json
+
+      - name: Compare with the committed artifact
+        run: |
+          python scripts/check_campaign_drift.py \
+            results/law_campaign.json \
+            .tmp/law_campaign.fresh.json
+
+      - name: Keep the fresh artifact for inspection
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: law-campaign-fresh
+          path: .tmp/law_campaign.fresh.json
+          if-no-files-found: warn

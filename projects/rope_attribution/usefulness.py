@@ -287,7 +287,8 @@ def measure_model(
     if not cfgv["checkpoint_inv_freq_found"]:
         raise RuntimeError(f"{model_id} has no rotary module, so it has no rotary pairs")
     rope_dim = int(cfgv["rope_dim"])
-    freqs = inv_freq(rope_dim, float(cfgv["rope_theta_declared"]))
+    theta = cfgv["rope_theta_declared"]
+    flat_freqs = inv_freq(rope_dim, float(theta)) if theta is not None else None
 
     if deltas is None:
         # The pre-registered grid itself, materialised as the int64 array the
@@ -300,12 +301,18 @@ def measure_model(
 
     per_prompt = []
     for i, text in enumerate(prompts):
-        hv = RM.collect_head_vectors(loaded.model, loaded.tokenizer, text)
+        hv = RM.collect(loaded, text)
         heads = []
         for layer in range(hv.n_layers):
+            layer_freqs = hv.freqs[layer] if hv.freqs is not None else flat_freqs
+            if layer_freqs is None:
+                raise RuntimeError(
+                    f"{model_id}: no frequency ladder for layer {layer}"
+                )
             for head in range(hv.n_heads):
                 rec = measure_head_cost(
-                    hv, freqs, rope_dim, deltas, n_pairs, seed + i * 1000 + layer * 31 + head,
+                    hv, layer_freqs, rope_dim, deltas, n_pairs,
+                    seed + i * 1000 + layer * 31 + head,
                     layer, head,
                 )
                 if rec:

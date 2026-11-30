@@ -1,0 +1,44 @@
+{
+  "schema": "rope_attribution/prompt_manifest/v1",
+  "seed": 20260906,
+  "prompts": [
+    {
+      "index": 0,
+      "sha256": "bbaff4d2ecd5892d4a442b0f53131641bf6e6f284761dd20fc0664bc97145762",
+      "text": "The capital of France is"
+    },
+    {
+      "index": 1,
+      "sha256": "ae97a8ddbe93a350d90c432fa1e3750bbedda11fde2c3d59d44400b20dd06248",
+      "text": "In 1969 the first humans landed on the moon, and"
+    },
+    {
+      "index": 2,
+      "sha256": "44f1fe2fac6b700501bb0a5f59ed6587f10402f0cdead42c9408859371992a69",
+      "text": "def quicksort(items):\n    if len(items) <= 1:\n        return items\n"
+    },
+    {
+      "index": 3,
+      "sha256": "d4819db58ab7072af01e5354ec6a8d14786676acf4cd83b47bc093d7655e1a98",
+      "text": "Water boils at one hundred degrees Celsius at sea level, which means that"
+    },
+    {
+      "index": 4,
+      "sha256": "bb48a4b1b3379210913b503fd9168771d2485fbcad5d7ad484ef12709297a2f3",
+      "text": "The three branches of the United States government are the Congress, the"
+    }
+  ],
+  "long_texts": [
+    {
+      "index": 0,
+      "sha256": "b5267332d5d4869a488168890f63185d53e1ea969bacaba90f3e36f7a0a9446b",
+      "text": "Attention in a transformer is a weighted average over the tokens a query chooses to look at. The weights come from a dot product between a projected query and a projected key, passed through a softmax so that they sum to one. Nothing in that description says which tokens a query should attend to, and the training signal is whatever the loss happens to reward. A rotary embedding changes the geometry of the dot product rather than the mechanism that produces it. It rotates the query and the key by angles that grow with their positions, and because the rotation is orthogonal it preserves the length of both vectors exactly. Two consequences follow immediately. The first is that the score between a query at position m and a key at position n depends on the content and on the gap n minus m, and on nothing else, so translating both positions together leaves the score untouched. The second is that the magnitude of the query and the key carry no positional information at all. Everything the encoding contributes is in the angle. That is a useful thing to know when you try to explain a score, because it tells you that any part of an explanation that talks about the size of a gate is not talking about position. It also means that the usual habit of rewriting a score as a product of a magnitude and a phase is not an approximation introduced for convenience. It is the exact form the computation already has. There is a second consequence, and it is less comfortable. Because the score is bilinear in the content vectors, it decomposes additively over the features of the query and the features of the key. That part is exact, to the last bit of a double. But each of those additive terms is a function of the gap, not a number. Ask how much a particular feature contributed and the honest answer is a curve indexed by distance, not a scalar you can put on a chart. Choose a distance and you have a number; change the distance and the number moves, sometimes by orders of magnitude, with no change at all in the features. This is the real obstacle to attributing a RoPE score to features, and it is not a failure of bilinearity. It is a consequence of the encoding doing its job. A representation that carried position additively, in a separate set of coordinates, would give clean scalars. This one cannot, and the only way to recover something close to a scalar is to approximate the rotation itself, by replacing the cosine and the sine with their second and first order expansions about zero. That approximation is excellent when the angle is small and useless when it is not, and the fastest channel in the ladder turns through a full radian per token, so at any distance beyond a handful of tokens there is always at least one channel for which the expansion is meaningless."
+    },
+    {
+      "index": 1,
+      "sha256": "297d839f02e2ba068f0a7df4b9957cb9de06bc3afc1ae080e5685d9b19a88244",
+      "text": "def merge_sort(values):\n    if len(values) < 2:\n        return list(values)\n    middle = len(values) // 2\n    left = merge_sort(values[:middle])\n    right = merge_sort(values[middle:])\n    out = []\n    i = 0\n    j = 0\n    while i < len(left) and j < len(right):\n        if left[i] <= right[j]:\n            out.append(left[i])\n            i += 1\n        else:\n            out.append(right[j])\n            j += 1\n    out.extend(left[i:])\n    out.extend(right[j:])\n    return out\n\n\nclass Counter:\n    def __init__(self, start=0):\n        self.value = start\n\n    def bump(self, amount=1):\n        self.value += amount\n        return self.value\n\n    def __repr__(self):\n        return f'Counter({self.value})'\n\n\ndef summarize(items):\n    counts = Counter()\n    for item in items:\n        counts.bump(1)\n    return sorted(counts.value, reverse=True)[:10]\n\n\nclass Ring:\n    \"\"\"Fixed capacity buffer that overwrites its oldest slot.\"\"\"\n\n    def __init__(self, capacity):\n        if capacity < 1:\n            raise ValueError('capacity must be positive')\n        self.capacity = capacity\n        self.slots = [None] * capacity\n        self.next = 0\n        self.size = 0\n\n    def push(self, value):\n        self.slots[self.next] = value\n        self.next = (self.next + 1) % self.capacity\n        self.size = min(self.size + 1, self.capacity)\n        return self\n\n    def drain(self):\n        out = list(self.slots)\n        self.slots = [None] * self.capacity\n        self.next = 0\n        self.size = 0\n        return out\n\n    def __iter__(self):\n        return iter(v for v in self.slots if v is not None)\n"
+    }
+  ],
+  "note": "The exact strings every campaign measurement consumes. Hash is over UTF-8 bytes; changing a prompt is a new campaign version."
+}

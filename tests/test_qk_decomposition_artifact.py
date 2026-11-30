@@ -27,7 +27,6 @@ import json
 from pathlib import Path
 
 import pytest
-
 from test_paper_claims import literal
 
 REPO = Path(__file__).resolve().parent.parent

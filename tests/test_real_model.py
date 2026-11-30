@@ -1219,7 +1219,7 @@ def test_load_model_pins_every_fetch_to_the_requested_revision(
         def __init__(self, commit: str) -> None:
             self.config = type("Cfg", (), {"_commit_hash": commit})()
 
-        def eval(self) -> "FakeModel":
+        def eval(self) -> FakeModel:
             return self
 
         def parameters(self) -> list:

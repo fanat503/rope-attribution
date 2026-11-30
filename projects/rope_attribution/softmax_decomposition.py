@@ -249,8 +249,7 @@ def odds_factors(
     Returned in log space as ``(n_pairs, n_keys)``; the tail is a separate
     vector.  A caller exponentiates only after subtracting its own maximum.
     """
-    delta = log_odds_matrix(pair_scores, anchor)
-    return delta
+    return log_odds_matrix(pair_scores, anchor)
 
 
 def softmax_weights(scores: np.ndarray, scale: float = 1.0) -> np.ndarray:
@@ -483,33 +482,39 @@ def measure_model(
     if not cfgv["checkpoint_inv_freq_found"]:
         raise RuntimeError(f"{model_id} has no rotary module")
     rope_dim = int(cfgv["rope_dim"])
-    theta = float(cfgv["rope_theta_declared"])
-    freqs = inv_freq(rope_dim, theta)
+    theta = cfgv["rope_theta_declared"]
+    flat_freqs = inv_freq(rope_dim, float(theta)) if theta is not None else None
     attns = RM.attention_modules(loaded.model)
     if not attns:
         raise RuntimeError(f"{model_id} exposes no attention modules")
 
     rows: list[dict] = []
     for text in prompts:
-        hv = RM.collect_head_vectors(
-            loaded.model, loaded.tokenizer, text, max_tokens=max_tokens
-        )
+        hv = RM.collect(loaded, text, max_tokens=max_tokens)
         queries = _sample_queries(hv.n_tokens, n_queries)
         for layer in range(hv.n_layers):
+            layer_freqs = hv.freqs[layer] if hv.freqs is not None else flat_freqs
+            if layer_freqs is None:
+                raise RuntimeError(
+                    f"{model_id}: no frequency ladder for layer {layer}"
+                )
             attn = attns[layer]
             scale = _score_scale(attn, hv.head_dim)
             cap = _softcap(attn)
             for head in range(hv.n_heads):
-                if hv.n_kv_groups and hv.n_kv_heads:
-                    # Replicated key heads are the same tensor; measuring every
-                    # replica would multiply one number by the group size and
-                    # make the head pool look more precise than it is.
-                    if head % hv.n_kv_groups:
-                        continue
+                # Replicated key heads are the same tensor; measuring every
+                # replica would multiply one number by the group size and make
+                # the head pool look more precise than it is.
+                if (
+                    hv.n_kv_groups
+                    and hv.n_kv_heads
+                    and head % hv.n_kv_groups
+                ):
+                    continue
                 rows.append(
                     measure_head(
                         hv,
-                        freqs,
+                        layer_freqs,
                         rope_dim,
                         layer,
                         head,

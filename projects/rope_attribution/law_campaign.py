@@ -48,6 +48,7 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import platform
 import subprocess
 import sys
@@ -70,11 +71,16 @@ __all__ = [
     "validate_registry",
     "git_state",
     "sha256_text",
+    "sha256_file",
+    "estimate_memory_bytes",
+    "available_memory_bytes",
+    "memory_guard",
     "config_facts",
     "check_expected",
     "provenance",
     "run_model",
     "run_campaign",
+    "plan_campaign",
     "write_results",
     "main",
 ]
@@ -97,7 +103,14 @@ REQUIRED_MODEL_FIELDS = {
 
 # The only status values the runner understands.  A typo in a hand-edited
 # registry must fail loudly rather than silently excluding a model.
-STATUS_VALUES = {"baseline", "planned", "optional", "blocked-adapter", "blocked-gated"}
+STATUS_VALUES = {
+    "baseline",
+    "planned",
+    "optional",
+    "blocked-adapter",
+    "blocked-gated",
+    "blocked-checkpoint",
+}
 GATED_VALUES = {False, "manual", "auto"}
 
 
@@ -175,6 +188,108 @@ def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def sha256_file(path: str | Path) -> str:
+    """Hash a checkpoint file without loading it into memory."""
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+DTYPE_BYTES = {"float32": 4, "bfloat16": 2, "float16": 2}
+
+
+def estimate_memory_bytes(entry: dict, dtype: str) -> int:
+    """A conservative upper bound for loading one checkpoint.
+
+    Weights are ``params * bytes``.  The factor 1.25 covers the transient
+    activations and the tokenizer/optimizer-free load path; it is deliberately
+    crude, because the guard's job is to refuse an obviously impossible load,
+    not to predict the allocator.
+    """
+    if dtype not in DTYPE_BYTES:
+        raise ValueError(f"dtype {dtype!r} is not one of {sorted(DTYPE_BYTES)}")
+    params = float(entry.get("params_m") or 0.0) * 1e6
+    return int(params * DTYPE_BYTES[dtype] * 1.25)
+
+
+def available_memory_bytes() -> int | None:
+    """Host memory available to this process, or ``None`` if unknown.
+
+    ``psutil`` is preferred when installed.  The two fallbacks cover the
+    platforms the campaign actually runs on: ``/proc/meminfo`` on Linux (the
+    TPU image) and ``GlobalMemoryStatusEx`` on Windows (the owner's host).  A
+    ``None`` means the guard reports that it did not check rather than guessing.
+    """
+    try:
+        import psutil
+
+        return int(psutil.virtual_memory().available)
+    except Exception:
+        pass
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = MEMORYSTATUSEX()
+            status.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return int(status.ullAvailPhys)
+        except Exception:
+            return None
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    except Exception:
+        return None
+    return None
+
+
+def memory_guard(entry: dict, dtype: str, device: str) -> dict:
+    """Refuse a CPU load that cannot fit, before the download starts.
+
+    A 32 GB float32 load on a 20 GB host does not fail cleanly: the OS starts
+    swapping, the process either dies or takes hours, and the campaign artifact
+    records a timeout instead of the real cause.  The guard turns that into one
+    sentence.
+    """
+    need = estimate_memory_bytes(entry, dtype)
+    if device != "cpu":
+        return {"checked": False, "reason": f"device {device!r} is not CPU", "need_bytes": need}
+    available = available_memory_bytes()
+    if available is None:
+        return {"checked": False, "reason": "available memory is unknown", "need_bytes": need}
+    ok = need <= int(0.85 * available)
+    if not ok:
+        raise RuntimeError(
+            f"{entry['id']}: loading {entry.get('params_m')}M parameters as {dtype} "
+            f"needs about {need / 2**30:.1f} GiB, but only "
+            f"{available / 2**30:.1f} GiB is available on this host. Use "
+            "--dtype bfloat16, a smaller checkpoint, or a sharded device."
+        )
+    return {
+        "checked": True,
+        "need_bytes": need,
+        "available_bytes": available,
+        "headroom": available - need,
+    }
+
+
 def _tower(config: Any) -> Any:
     return getattr(config, "text_config", config)
 
@@ -237,6 +352,11 @@ def config_facts(model: Any) -> dict:
         )
     qk_norm = any(
         hasattr(attn, "q_norm") or hasattr(attn, "k_norm") for attn in attns
+    ) or bool(getattr(tower, "qk_norm", False))
+    rope_block = _rope_block(tower)
+    per_type = any(isinstance(value, dict) for value in rope_block.values())
+    rope_theta = None if per_type else _float_field(
+        tower, ("rope_theta", "rotary_emb_base"), 10_000.0
     )
     return {
         "model_type": str(getattr(cfg, "model_type", "") or ""),
@@ -247,7 +367,26 @@ def config_facts(model: Any) -> dict:
         or _int_field(tower, "n_head"),
         "num_key_value_heads": n_kv,
         "head_dim": head_dim,
-        "rope_theta": _float_field(tower, ("rope_theta", "rotary_emb_base"), 10_000.0),
+        "rope_theta": rope_theta,
+        "rope_theta_by_type": (
+            {
+                name: float(block.get("rope_theta", 10_000.0))
+                for name, block in rope_block.items()
+                if isinstance(block, dict)
+            }
+            if per_type
+            else None
+        ),
+        "rope_type_by_type": (
+            {
+                name: str(block.get("rope_type", "default"))
+                for name, block in rope_block.items()
+                if isinstance(block, dict)
+            }
+            if per_type
+            else None
+        ),
+        "layer_types": list(getattr(tower, "layer_types", None) or []) or None,
         "partial_rotary_factor": _float_field(
             tower, ("partial_rotary_factor", "rotary_pct"), 1.0
         ),
@@ -356,10 +495,61 @@ def run_model(
     max_tokens: int,
     with_softmax: bool = True,
     softmax_max_tokens: int = 128,
+    dtype: str = "float32",
+    device: str = "cpu",
 ) -> dict:
     """Load once, validate the registry, run every requested measurement."""
     revision = None if entry["revision"] == "local" else entry["revision"]
-    loaded = RM.load_model(entry["id"], seed=seed, revision=revision)
+    adapter = str(entry.get("adapter", "flat"))
+    guard = (
+        {"checked": False, "reason": "extracted manifest, no model load"}
+        if adapter == "extracted"
+        else memory_guard(entry, dtype, device)
+    )
+    if adapter == "own":
+        from rope_attribution import own_model as OM
+
+        checkpoint = entry.get("checkpoint")
+        if not checkpoint:
+            raise RuntimeError(
+                f"{entry['id']}: adapter 'own' needs a 'checkpoint' path in the "
+                "registry entry"
+            )
+        path = Path(checkpoint)
+        if not path.exists():
+            raise FileNotFoundError(
+                f"{entry['id']}: trained checkpoint not found at {path}; the "
+                "training run has not produced it yet"
+            )
+        loaded = OM.load_own_checkpoint(path, device=device)
+    elif adapter == "gemma3":
+        from rope_attribution import gemma3 as G3
+
+        loaded = G3.load_gemma3(
+            entry["id"],
+            revision=revision,
+            dtype=dtype,
+            device=device,
+            seed=seed,
+        )
+    elif adapter == "extracted":
+        from rope_attribution import tpu_extract as TX
+
+        manifest = entry.get("manifest")
+        if not manifest:
+            raise RuntimeError(
+                f"{entry['id']}: adapter 'extracted' needs a 'manifest' path in "
+                "the registry entry"
+            )
+        loaded = TX.extracted_loaded(manifest)
+    else:
+        loaded = RM.load_model(
+            entry["id"],
+            seed=seed,
+            revision=revision,
+            dtype=dtype,
+            device=device,
+        )
     if revision is not None and loaded.revision not in (None, revision):
         raise RuntimeError(
             f"{entry['id']}: registry pins {revision}, loaded {loaded.revision}"
@@ -367,6 +557,12 @@ def run_model(
     checks = check_expected(loaded.model, entry)
     prov = provenance(entry, prompts)
     prov["revision_resolved"] = loaded.revision
+    prov["dtype"] = dtype
+    prov["device"] = device
+    prov["memory_guard"] = guard
+    if adapter == "own":
+        prov["checkpoint"] = str(entry["checkpoint"])
+        prov["checkpoint_sha256"] = sha256_file(entry["checkpoint"])
     try:
         collapse = PC.measure_model(
             entry["id"],
@@ -392,7 +588,7 @@ def run_model(
                 max_tokens=min(int(max_tokens), int(softmax_max_tokens)),
                 loaded=loaded,
             )
-            if with_softmax
+            if with_softmax and adapter != "own"
             else None
         )
     finally:
@@ -405,6 +601,12 @@ def run_model(
         "collapse": collapse,
         "usefulness": useful,
         "softmax_decomposition": softmax,
+        "softmax_note": (
+            "skipped: the local trainer does not expose post-softmax attention "
+            "probabilities; the exactness check runs on the public checkpoints"
+            if with_softmax and adapter == "own"
+            else None
+        ),
         "headline": _headline(collapse, useful, softmax),
     }
 
@@ -448,6 +650,9 @@ def run_campaign(
     max_tokens: int | None = None,
     with_softmax: bool = True,
     softmax_max_tokens: int = 128,
+    dtype: str = "float32",
+    device: str = "cpu",
+    existing: dict | None = None,
 ) -> dict:
     """Run every requested entry, recording failures instead of aborting."""
     campaign = dict(registry.get("campaign", {}))
@@ -474,7 +679,19 @@ def run_campaign(
         if missing:
             raise ValueError(f"registry has no entry for {sorted(missing)}")
 
-    rows = []
+    rows = list((existing or {}).get("models", []))
+    done = {
+        row.get("provenance", {}).get("model_id")
+        for row in rows
+        if row.get("status") == "ok"
+    }
+    entries = [entry for entry in entries if entry["id"] not in done]
+    retry = {entry["id"] for entry in entries}
+    rows = [
+        row
+        for row in rows
+        if row.get("provenance", {}).get("model_id") not in retry
+    ]
     for entry in entries:
         try:
             rows.append(
@@ -488,9 +705,11 @@ def run_campaign(
                     max_tokens=max_tokens,
                     with_softmax=with_softmax,
                     softmax_max_tokens=softmax_max_tokens,
+                    dtype=dtype,
+                    device=device,
                 )
             )
-        except Exception as exc:  # noqa: BLE001 - the artifact records the reason
+        except Exception as exc:
             rows.append(
                 {
                     "schema": SCHEMA,
@@ -511,11 +730,61 @@ def run_campaign(
             "max_tokens": max_tokens,
             "softmax_max_tokens": softmax_max_tokens,
             "with_softmax": with_softmax,
+            "dtype": dtype,
+            "device": device,
         },
         "models": rows,
         "n_models": len(rows),
         "n_errors": sum(1 for row in rows if row["status"] == "error"),
     }
+
+
+def plan_campaign(
+    registry: dict,
+    *,
+    model_ids: Sequence[str] | None = None,
+    dtype: str = "float32",
+    device: str = "cpu",
+) -> list[dict]:
+    """What a campaign would run, without loading a checkpoint.
+
+    The plan is the answer to "did I ask for the right models" before a
+    multi-hour download.  It records the registry status, the adapter, the
+    expected geometry, whether a local checkpoint exists, and the memory
+    estimate, so a missing file or an impossible dtype shows up as a line in a
+    table rather than as a traceback after the download.
+    """
+    wanted = set(model_ids) if model_ids is not None else None
+    if wanted is None:
+        entries = [
+            entry for entry in registry["models"] if entry["status"] == "baseline"
+        ]
+    else:
+        entries = [entry for entry in registry["models"] if entry["id"] in wanted]
+        missing = wanted - {entry["id"] for entry in entries}
+        if missing:
+            raise ValueError(f"registry has no entry for {sorted(missing)}")
+    plan = []
+    for entry in entries:
+        checkpoint = entry.get("checkpoint")
+        exists = None
+        if checkpoint:
+            exists = Path(checkpoint).exists()
+        plan.append(
+            {
+                "id": entry["id"],
+                "status": entry["status"],
+                "adapter": entry["adapter"],
+                "hardware": entry["hardware"],
+                "gated": entry["gated"],
+                "revision": entry["revision"],
+                "checkpoint": checkpoint,
+                "checkpoint_exists": exists,
+                "estimated_bytes": estimate_memory_bytes(entry, dtype),
+                "expected": entry["expected"],
+            }
+        )
+    return plan
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -528,9 +797,47 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--softmax-max-tokens", type=int, default=128)
     parser.add_argument("--skip-softmax", action="store_true")
     parser.add_argument("--n-pairs", type=int, default=None)
+    parser.add_argument(
+        "--dtype",
+        default="float32",
+        choices=sorted(DTYPE_BYTES),
+        help="weight dtype; bfloat16 for checkpoints that do not fit in float32",
+    )
+    parser.add_argument(
+        "--device",
+        default="cpu",
+        help="torch device for the loaded checkpoint (cpu, cuda, xla)",
+    )
+    parser.add_argument(
+        "--plan",
+        action="store_true",
+        help="print what would run and exit without loading a checkpoint",
+    )
+    parser.add_argument(
+        "--resume",
+        action="store_true",
+        help="keep successful rows in --out and run only the missing models",
+    )
     args = parser.parse_args(argv)
 
     registry = load_registry(args.registry)
+    if args.plan:
+        plan = plan_campaign(
+            registry,
+            model_ids=args.models,
+            dtype=args.dtype,
+            device=args.device,
+        )
+        print(json.dumps(plan, indent=2, sort_keys=True))
+        return 0
+
+    existing = None
+    if args.resume and args.out.exists():
+        existing = json.loads(args.out.read_text(encoding="utf-8"))
+        if existing.get("schema") != SCHEMA:
+            raise ValueError(
+                f"{args.out}: schema is {existing.get('schema')!r}, expected {SCHEMA!r}"
+            )
     payload = run_campaign(
         registry,
         model_ids=args.models,
@@ -539,6 +846,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         with_softmax=not args.skip_softmax,
         softmax_max_tokens=args.softmax_max_tokens,
         n_pairs=args.n_pairs,
+        dtype=args.dtype,
+        device=args.device,
+        existing=existing,
     )
     write_results(payload, args.out)
     print(
