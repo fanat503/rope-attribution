@@ -109,7 +109,7 @@
       "gated": false,
       "adapter": "flat",
       "hardware": "cpu",
-      "status": "planned",
+      "status": "baseline",
       "expected": {
         "model_type": "gpt_neox",
         "hidden_size": 1024,

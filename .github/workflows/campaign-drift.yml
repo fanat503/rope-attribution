@@ -4,7 +4,7 @@ name: Campaign drift
 # runs on every commit.  This job is the opposite, by design.  It re-measures
 # the baseline checkpoints from scratch and asks whether the committed
 # artifact still reproduces.  That is the check behind every number in the
-# paper's model table, and it needs ~1.5 GB of weights and tens of minutes, so
+# paper's model table, and it needs ~2.5 GB of weights and tens of minutes, so
 # it runs weekly and on demand rather than on every push.
 #
 # If this job goes red, do not regenerate the artifact to make it green.  The

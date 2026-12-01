@@ -36,8 +36,9 @@ Two consequences matter for the paper.
    a rate on a named grid and never claims to have reconstructed the profile.
 
 The module is deliberately model-free.  ``measure`` reads only the ``q_proj``
-and ``k_proj`` matrices of the pinned baseline checkpoints; it does not run a
-forward pass and does not need a GPU.
+and ``k_proj`` matrices of the three canonical checkpoints --- or of the rows
+named explicitly with ``--models`` --- and neither runs a forward pass nor needs
+a GPU.
 """
 
 from __future__ import annotations
@@ -47,6 +48,7 @@ import json
 import math
 import platform
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -67,12 +69,27 @@ __all__ = [
     "evaluation_matrix",
     "sampling_diagnosis",
     "frequency_support",
+    "CANONICAL",
+    "select_models",
     "measure",
     "write_results",
     "main",
 ]
 
 SCHEMA = "rope_attribution/qk_decomposition/v1"
+
+#: The checkpoints the paper's 558 layer-heads are measured on.
+#:
+#: This is a frozen evidence set, not "whatever the registry currently calls a
+#: baseline".  Promoting a checkpoint --- as the 410M row was promoted for the
+#: window campaign --- must not silently extend a committed artifact and change
+#: a number the paper states.  A new row is requested with --models and
+#: lands in a new artifact, whose count is then a new claim.
+CANONICAL = (
+    "EleutherAI/pythia-160m",
+    "JackFram/llama-160m",
+    "HuggingFaceTB/SmolLM-135M",
+)
 
 # The 90-degree rotation on one pair: J(x1, x2) = (-x2, x1).  RoPE's block is
 # cos * I + sin * J, which is why the sine term carries this matrix.
@@ -391,22 +408,52 @@ def _git_state() -> dict[str, Any]:
     }
 
 
+def select_models(
+    registry: dict[str, Any],
+    model_ids: Sequence[str] | None = None,
+) -> list[dict[str, Any]]:
+    """The flat checkpoints this artifact covers.
+
+    The default is :data:`CANONICAL`, the three checkpoints the paper's count is
+    stated on.  Registry status is deliberately not consulted: a promotion would
+    otherwise change a committed artifact behind the paper's back.  An explicit
+    ``model_ids`` request names extra rows --- that is how a checkpoint is
+    measured before it joins the canonical set --- but it never bypasses the
+    adapter check: the decomposition reads ``q_proj``/``k_proj`` weights
+    directly, and a nested text tower or a fused QKV layout is a different
+    measurement, not a slower one.
+    """
+    entries = {entry["id"]: entry for entry in registry["models"]}
+    wanted = tuple(CANONICAL if model_ids is None else model_ids)
+    if not wanted:
+        raise ValueError("no checkpoints selected")
+    duplicates = sorted({mid for mid in wanted if wanted.count(mid) > 1})
+    if duplicates:
+        raise ValueError(f"duplicate checkpoint ids: {duplicates}")
+    missing = [mid for mid in wanted if mid not in entries]
+    if missing:
+        raise ValueError(f"registry has no entry for {sorted(missing)}")
+    not_flat = [mid for mid in wanted if entries[mid].get("adapter") != "flat"]
+    if not_flat:
+        raise ValueError(
+            f"{sorted(not_flat)} are not flat checkpoints; the decomposition "
+            "reads q_proj/k_proj weights and cannot measure a nested or fused "
+            "projection"
+        )
+    return [entries[mid] for mid in wanted]
+
+
 def measure(
     registry_path: str | Path = "configs/models.json",
     deltas: tuple[int, ...] = (1, 7, 64, 512),
     seed: int = 20261128,
+    model_ids: Sequence[str] | None = None,
 ) -> dict[str, Any]:
-    """Check the identity and the rank bound on the pinned baseline checkpoints."""
+    """Check the identity and the rank bound on the pinned checkpoints."""
     from safetensors import safe_open
 
     registry = json.loads(Path(registry_path).read_text(encoding="utf-8"))
-    models = [
-        entry
-        for entry in registry["models"]
-        if entry.get("status") == "baseline" and entry.get("adapter") == "flat"
-    ]
-    if not models:
-        raise ValueError("registry has no flat baseline entries")
+    models = select_models(registry, model_ids)
 
     rows = []
     for entry in models:
@@ -527,9 +574,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--registry", default="configs/models.json")
     parser.add_argument("--out", default="results/qk_decomposition.json")
     parser.add_argument("--seed", type=int, default=20261128)
+    parser.add_argument(
+        "--models",
+        nargs="*",
+        default=None,
+        help="explicit checkpoint ids; default is the three canonical ones",
+    )
     args = parser.parse_args(argv)
 
-    payload = measure(args.registry, seed=args.seed)
+    payload = measure(args.registry, seed=args.seed, model_ids=args.models)
     path = write_results(payload, args.out)
     for row in payload["models"]:
         print(

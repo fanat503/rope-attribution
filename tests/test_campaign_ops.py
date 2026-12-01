@@ -35,6 +35,7 @@ def test_plan_lists_only_the_baselines_by_default() -> None:
         "EleutherAI/pythia-160m",
         "JackFram/llama-160m",
         "HuggingFaceTB/SmolLM-135M",
+        "EleutherAI/pythia-410m-deduped",
     ]
     for row in plan:
         assert row["status"] == "baseline"

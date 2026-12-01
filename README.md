@@ -82,7 +82,7 @@ the suite.
 
 ```bash
 pip install -e . && pip install -r requirements-dev.txt
-pytest -q                                        # 1967 tests (CPU-only install)
+pytest -q                                        # 1968 tests (CPU-only install)
 python -m projects.rope_attribution.experiments  # results/measurements.json
 python -m projects.rope_attribution.statistics  # results/statistics.json
 python -m projects.rope_attribution.sensitivity  # results/sensitivity.json
@@ -115,15 +115,17 @@ checkpoint:
 ```bash
 python -m projects.rope_attribution.law_campaign --plan
 python -m projects.rope_attribution.law_campaign --out results/law_campaign.json
-python scripts/check_campaign_drift.py results/law_campaign.json fresh.json
+python scripts/check_campaign_drift.py results/law_campaign.json "$FRESH"
 ```
 
 `--plan` prints the registry row, the resolved revision, the expected geometry
 and the memory estimate without loading anything. A default run covers only the
 `baseline` rows; `planned` and `blocked-*` checkpoints need an explicit
 `--models` request. The weekly and on-demand
-`.github/workflows/campaign-drift.yml` job re-measures the baselines and compares
-them with the committed artifact. On a TPU, `tpu_extract.py` captures the
+`.github/workflows/campaign-drift.yml` job re-measures the baselines into a
+fresh file and compares it with the committed artifact via
+`scripts/check_campaign_drift.py`; the same command with a hand-written
+`$FRESH` runs the gate locally. On a TPU, `tpu_extract.py` captures the
 pre-RoPE Q/K vectors and the per-layer ladders into a resumable manifest; the
 campaign measures the extracted arrays through the same adapter
 (`adapter: "extracted"`).
@@ -303,7 +305,7 @@ projects/rope_attribution/
   real_model.py   identities re-measured on three trained checkpoints
   figures.py      the figure set, values computed at run time or read from the
                   results/ artifacts
-tests/            1967 tests (CPU-only install)
+tests/            1968 tests (CPU-only install)
 figures/          sixteen figures, each with a CSV sidecar
 results/          measurements.json  (structural facts)
                     statistics.json          (grid-independence, seed spread)

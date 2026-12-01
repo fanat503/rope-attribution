@@ -1,7 +1,7 @@
 """The committed campaign artifact, checked against its pre-registration.
 
 ``tests/test_law_campaign.py`` pins the runner's behaviour. This file pins the
-*measurement*: it reads ``results/law_campaign.json`` and asks whether the three
+*measurement*: it reads ``results/law_campaign.json`` and asks whether the
 baselines obey the window law, reproduce the committed rate, and keep the
 softmax identities at their floors. A runner test can pass while the artifact
 was produced by a stale grid or a different model set; these tests read the
@@ -9,7 +9,7 @@ numbers the paper quotes.
 
 Mutation verdicts
 -----------------
-* ``test_the_campaign_has_three_clean_baseline_rows`` fails if a checkpoint is
+* ``test_the_campaign_has_four_clean_baseline_rows`` fails if a checkpoint is
   dropped, a row errors, or the artifact is written from a dirty tree.
 * ``test_every_row_is_pinned_to_its_registry_revision`` fails if the loader
   ignores the registry revision, because ``revision_resolved`` then differs.
@@ -45,7 +45,13 @@ BASELINES = (
     "EleutherAI/pythia-160m",
     "JackFram/llama-160m",
     "HuggingFaceTB/SmolLM-135M",
+    "EleutherAI/pythia-410m-deduped",
 )
+
+# ``results/usefulness.json`` was measured on these three; the 410M row is a
+# campaign replication of the same functional at a larger scale, so it is not
+# part of the equality check against that artifact.
+CANONICAL = BASELINES[:3]
 
 # The theorem is exact; these absorb the JSON round-trip and float64 trig.
 EXACT = 1e-12
@@ -83,10 +89,10 @@ def _by_id(artifact: dict) -> dict[str, dict]:
     return {row["provenance"]["model_id"]: row for row in _rows(artifact)}
 
 
-def test_the_campaign_has_three_clean_baseline_rows(artifact: dict) -> None:
+def test_the_campaign_has_four_clean_baseline_rows(artifact: dict) -> None:
     rows = _rows(artifact)
     assert [row["provenance"]["model_id"] for row in rows] == list(BASELINES)
-    assert artifact["n_models"] == 3
+    assert artifact["n_models"] == 4
     assert artifact["n_errors"] == 0
     for row in rows:
         assert row["status"] == "ok"
@@ -119,7 +125,7 @@ def test_bins_past_threshold_are_exactly_one(artifact: dict) -> None:
             if b["x_lo"] >= TWO_PI:
                 assert b["rel_minimax_median"] == pytest.approx(1.0, abs=EXACT)
                 assert b["rel_minimax_min"] == pytest.approx(1.0, abs=EXACT)
-    assert n_bins == 44
+    assert n_bins == 58
 
 
 def test_bins_below_threshold_stay_inside_the_band(artifact: dict) -> None:
@@ -141,16 +147,20 @@ def test_the_pooled_rate_reproduces_the_committed_baseline(
 ) -> None:
     rows = _by_id(artifact)
     pooled = sum(
-        rows[mid]["usefulness"]["sign_flip_fraction_pooled"] for mid in BASELINES
-    ) / len(BASELINES)
+        rows[mid]["usefulness"]["sign_flip_fraction_pooled"] for mid in CANONICAL
+    ) / len(CANONICAL)
     baseline = json.loads(BASELINE_USEFULNESS.read_text(encoding="utf-8"))
     assert abs(pooled - baseline["pooled"]["sign_flip_fraction"]) <= RATE_TOLERANCE
 
-    # The ordering is part of the baseline: the partial-RoPE checkpoint sits
+    # The ordering is part of the baseline: the partial-RoPE checkpoints sit
     # above the two full-RoPE ones, and the two full-RoPE ones are a tenth of a
     # point apart.  A grid or prompt change large enough to reorder them is a
-    # finding, not noise.
+    # finding, not noise.  The 410M row extends the same pre-registered rule to
+    # a second scale point.
     pythia = rows["EleutherAI/pythia-160m"]["usefulness"][
+        "sign_flip_fraction_pooled"
+    ]
+    pythia_410m = rows["EleutherAI/pythia-410m-deduped"]["usefulness"][
         "sign_flip_fraction_pooled"
     ]
     llama = rows["JackFram/llama-160m"]["usefulness"]["sign_flip_fraction_pooled"]
@@ -158,6 +168,7 @@ def test_the_pooled_rate_reproduces_the_committed_baseline(
         "sign_flip_fraction_pooled"
     ]
     assert pythia > smol > llama
+    assert pythia_410m > smol > llama
 
 
 def test_the_softmax_identities_stay_under_their_ceilings(artifact: dict) -> None:

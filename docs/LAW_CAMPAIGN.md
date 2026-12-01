@@ -2,13 +2,13 @@
 
 **Status boundary.** This document fixes the hypotheses, the checkpoint set, the
 texts, the windows and the decision rules *before* the campaign is run on the
-new checkpoints. The three baseline rows already exist in
+new checkpoints. The three canonical rows already exist in
 `results/collapse.json` and `results/usefulness.json`; the campaign re-measures
 them under one provenance block, so a disagreement is a finding about the
 runner, not a licence to pick the older number. The baseline re-measurement is
-recorded in Section 10; the 410M, 2B, 4B and 8B rows are still future work. No
-number below is a new result, and nothing here enters `paper/main.tex` until
-the corresponding artifact is committed.
+recorded in Section 10, together with the first scale point (410M); the 2B, 4B
+and 8B rows are still future work. No number below is a new result, and nothing
+here enters `paper/main.tex` until the corresponding artifact is committed.
 
 ## 1. The question
 
@@ -45,12 +45,12 @@ campaign asks four things at once:
 commit (or the sentinel `local`), and the runner refuses a loaded config whose
 geometry disagrees with its `expected` block.
 
-| model | params | role | adapter | status at freeze | why |
+| model | params | role | adapter | status | why |
 | --- | ---: | --- | --- | --- | --- |
 | `EleutherAI/pythia-160m` | 160M | baseline | flat | baseline | partial RoPE (25%), the dilution reference |
 | `JackFram/llama-160m` | 160M | baseline | flat | baseline | full RoPE, no GQA |
 | `HuggingFaceTB/SmolLM-135M` | 135M | baseline | flat | baseline | full RoPE with 3 KV groups |
-| `EleutherAI/pythia-410m-deduped` | 410M | scale-cheap | flat | planned | cheapest scale point with a public SAE; partial RoPE (25%) |
+| `EleutherAI/pythia-410m-deduped` | 410M | scale-cheap | flat | baseline | cheapest scale point with a public SAE; partial RoPE (25%), measured in §10 |
 | `Qwen/Qwen3-8B-Base` | 8.0B | QK-norm scale | flat | planned | ungated, 32 query / 8 KV heads, QK-norm, theta 1e6 |
 | `google/gemma-2-2b` | 2.0B | Gemma Scope | flat | blocked-gated | license not accepted; softcap 50, no QK-norm |
 | `google/gemma-3-4b-pt` | 4.0B | QK-norm scale | gemma3 | blocked-gated | nested text tower, dual RoPE, sliding 1024; adapter ready, license manual |
@@ -208,32 +208,47 @@ checkpoint is allowed without a version bump only if its `expected` geometry is
 complete and its status is `planned` or `blocked-*`; promoting it to `baseline`
 is a decision recorded with the artifact that measured it.
 
-## 10. First run: the three baselines
+## 10. First run: the four baselines
 
-The three baseline rows were measured at commit `50a6a26` with a clean working
-tree; the artifact is `results/law_campaign.json`. All three revisions resolved
-to their registry pins, every geometry check passed, and the run took one
-process per checkpoint.
+The four rows were measured at commit `8be8983` with a clean working tree; the
+artifact is `results/law_campaign.json`. All four revisions resolved to their
+registry pins, every geometry check passed, and the run took one process per
+checkpoint. The 410M row was requested explicitly while its registry status was
+still `planned`; promoting it to `baseline` is the decision this artifact
+records, as §9 requires. The campaign block now also records `dtype` and
+`device`; the frozen fields of §9 are unchanged.
 
-- **H1 passed on all 44 bins.** Every bin with `x >= 2 pi` reports the minimax
+- **H1 passed on all 58 bins.** Every bin with `x >= 2 pi` reports the minimax
   error exactly `1` (median and minimum), and every sub-threshold bin lies
-  inside the band. The past-threshold fractions are `0.750`, `0.719`, `0.719`.
-- **H2 passed.** The pooled sign-flip rate is `27.040%`, against the committed
-  `27.042%`: a difference of `0.002` points. Per model the campaign gives
-  `28.416%` (Pythia), `26.292%` (Llama) and `26.413%` (SmolLM); the ordering
-  and the Pythia gap are unchanged.
+  inside the band. The past-threshold fractions are `0.750`, `0.719`, `0.719`,
+  `0.750`.
+- **H2 passed.** The pooled sign-flip rate over the three canonical checkpoints is
+  `27.040%`, against the committed `27.042%`: a difference of `0.002` points.
+  Per model the campaign gives `28.416%` (Pythia-160M), `26.292%` (Llama),
+  `26.413%` (SmolLM) and `27.847%` (Pythia-410M); the pre-registered ordering
+  holds, with both partial-RoPE checkpoints above both full-RoPE ones.
+- **H4 opened.** The 410M row is the first scale point. Its past-threshold
+  fraction is `0.750`, identical to the 160M Pythia row, because both rotate the
+  same quarter of each head at the same base: scale alone does not move which
+  pairs are past `2 pi`. The rate moves by `0.57` points from 160M to 410M, and
+  the channel-level minimax error is still exactly `1` past the threshold. That
+  is the law's scale-invariance at the resolution this campaign can test; the
+  2B, 4B and 8B rows remain future work.
 - **H5 passed.** The largest log-odds residual is `8.3e-11`, the contrast and
   blindness residuals are `1.1e-13` and `1.2e-13`, and the centred gradient is
-  `1.9e-6`, all below the pre-registered ceilings.
+  `5.3e-6`, all below the pre-registered ceilings.
 
-The rate and the score-level median differ from the committed baselines in the
-fourth decimal (Pythia's score error is `0.0516` here against `0.0522` in
-`results/collapse.json`). The law-level quantities are exact, two consecutive
-runs on this host are bit-identical, and the residual difference is consistent
-with a float32 BLAS reduction order that changed between the hosts that
-produced the two artifacts. The paper keeps the committed canonical values;
-this artifact is a replication, not a replacement. Bit equality would require
-pinning the BLAS and the thread count, which the artifact does not do.
+The three canonical rows reproduce the previous campaign artifact bit for bit:
+same headline values, the same `44` bins, the same usefulness payload and the
+same softmax floors. The 410M row is new, and the total is now `58` bins.
+Against `results/collapse.json` the rate and the score-level median still differ
+in the fourth decimal (Pythia's score error is `0.0516` here against `0.0522` in
+that artifact); the law-level quantities are exact, and the residual is
+consistent with a float32 BLAS reduction order between the hosts that produced
+the two artifacts. The paper keeps the committed canonical values; this
+artifact is a replication, not a replacement. Bit equality with `collapse.json`
+would require pinning the BLAS and the thread count, which the artifact does
+not do.
 
 ## 11. Pre-campaign tooling
 
