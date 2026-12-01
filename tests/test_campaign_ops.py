@@ -12,6 +12,9 @@ Mutation verdicts
   silently accepts 8000M float32 on a laptop.
 * ``test_resume_keeps_successful_rows`` fails if the second run drops the first
   model's row or re-runs it.
+* ``test_resume_refuses_a_different_campaign_block`` fails if ``--resume``
+  splices rows measured under a different seed or grid into one artifact, which
+  leaves a single top-level campaign block describing two experiments.
 """
 
 from __future__ import annotations
@@ -133,8 +136,43 @@ def test_resume_keeps_successful_rows(monkeypatch) -> None:
 def test_resume_runs_a_model_that_failed(monkeypatch) -> None:
     calls: list[str] = []
 
-    def fake_run(entry, **_kwargs):
+    def failing(entry, **_kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(LC, "run_model", failing)
+    registry = {
+        "schema": LC.REGISTRY_SCHEMA,
+        "campaign": {"seed": 7, "windows": [2], "distance_grid": [1]},
+        "models": [
+            {
+                "id": "a/model",
+                "revision": "a" * 40,
+                "role": "x",
+                "family": "llama",
+                "params_m": 1,
+                "gated": False,
+                "adapter": "flat",
+                "hardware": "cpu",
+                "status": "baseline",
+                "expected": {"hidden_size": 32},
+            }
+        ],
+    }
+    first = LC.run_campaign(registry)
+    assert first["n_errors"] == 1
+
+    def passing(entry, **_kwargs):
         calls.append(entry["id"])
+        return {"status": "ok", "provenance": {"model_id": entry["id"]}}
+
+    monkeypatch.setattr(LC, "run_model", passing)
+    payload = LC.run_campaign(registry, existing=first)
+    assert calls == ["a/model"]
+    assert payload["n_errors"] == 0
+
+
+def test_resume_refuses_a_different_campaign_block(monkeypatch) -> None:
+    def fake_run(entry, **_kwargs):
         return {"status": "ok", "provenance": {"model_id": entry["id"]}}
 
     monkeypatch.setattr(LC, "run_model", fake_run)
@@ -156,19 +194,9 @@ def test_resume_runs_a_model_that_failed(monkeypatch) -> None:
             }
         ],
     }
-    existing = {
-        "schema": LC.SCHEMA,
-        "models": [
-            {
-                "status": "error",
-                "provenance": {"model_id": "a/model"},
-                "error": "boom",
-            }
-        ],
-    }
-    payload = LC.run_campaign(registry, existing=existing)
-    assert calls == ["a/model"]
-    assert payload["n_errors"] == 0
+    first = LC.run_campaign(registry)
+    with pytest.raises(ValueError, match="resume refused"):
+        LC.run_campaign(registry, seed=8, existing=first)
 
 
 def test_main_plan_prints_json_without_loading(capsys, monkeypatch) -> None:

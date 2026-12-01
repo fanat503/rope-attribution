@@ -25,9 +25,9 @@ XLA
 ---
 ``torch_xla`` is optional.  Without it the same code runs on CPU, which is how
 the test suite exercises capture, resume and the extracted loader.  With it,
-``device="xla"`` moves the model, ``xm.mark_step()`` bounds the graph after each
-layer, and ``--shard fsdp`` marks every parameter's first dimension on a 1D
-mesh.  ``--shard tp`` is deliberately not implemented: tensor parallelism needs
+``device="xla"`` moves the model, each layer's ``.cpu()`` copy ends its graph
+segment, ``xm.mark_step()`` closes the prompt, and ``--shard fsdp`` marks every
+parameter's first dimension on a 1D mesh.  ``--shard tp`` is deliberately not implemented: tensor parallelism needs
 a different spec per projection (column for q/k/v, row for o), and guessing it
 would produce wrong numbers rather than a slow run.
 """
@@ -67,6 +67,24 @@ __all__ = [
 
 SCHEMA = "rope_attribution/tpu_extract/v1"
 CHUNK_SCHEMA = "rope_attribution/tpu_extract_chunk/v1"
+
+# Everything that decides what a stored chunk *means*.  A chunk is only
+# reusable while all of these agree with the new run: the same checkpoint and
+# head geometry, the same token budget, and the same ladder the measurement will
+# divide by.  ``test_resume_refuses_a_different_token_budget`` and
+# ``test_resume_refuses_a_changed_ladder`` pin the two that a naive resume key
+# misses.
+_RESUME_KEYS = (
+    "model_id",
+    "revision",
+    "n_layers",
+    "n_heads",
+    "head_dim",
+    "max_tokens",
+    "qk_norm",
+    "freqs_by_layer",
+    "dtype",
+)
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -275,11 +293,12 @@ def extract_from_loaded(
     manifest: dict
     if resume and manifest_path.exists():
         previous = read_manifest(manifest_path)
-        for key in ("model_id", "revision", "n_layers", "n_heads", "head_dim", "dtype"):
-            if previous.get(key) != (expected.get(key) if key != "dtype" else dtype):
+        current = {**expected, "dtype": dtype}
+        for key in _RESUME_KEYS:
+            if previous.get(key) != current.get(key):
                 raise RuntimeError(
                     f"{out}: existing manifest has {key}={previous.get(key)!r}, "
-                    f"this extraction has {expected.get(key) if key != 'dtype' else dtype!r}"
+                    f"this extraction has {current.get(key)!r}"
                 )
         if previous.get("prompt_sha256") != expected["prompt_sha256"]:
             raise RuntimeError(
@@ -556,9 +575,17 @@ class ExtractedModel:
             if theta is None:
                 theta = 10_000.0
             self.rotary_emb = _FlatRotaryEmbedding(freqs[0], float(theta))
+            # A partial-RoPE checkpoint (Pythia rotates a quarter of each head)
+            # stores a shorter ladder than its head width.  The manifest records
+            # ``rope_dim``, so the shim can state the fraction the checkpoint
+            # actually rotates instead of assuming full RoPE; ``config_facts``
+            # and ``validate_config`` both read this field, and a wrong fraction
+            # makes the extracted row fail its registry check.
+            head_dim = int(manifest["head_dim"])
+            rope_dim = int(manifest.get("rope_dim") or head_dim)
             rope = {
                 "rope_theta": float(theta),
-                "partial_rotary_factor": 1.0,
+                "partial_rotary_factor": (rope_dim / head_dim) if head_dim else 1.0,
                 "rope_type": "default",
             }
         self.config = SimpleNamespace(
@@ -683,6 +710,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"wrote {args.out / 'manifest.json'}: {len(manifest['chunks'])} chunks, "
         f"{manifest['n_layers']} layers, complete={manifest['complete']}"
     )
+    if not manifest["complete"]:
+        # A scheduler that only reads the exit code must not mistake a partial
+        # extraction for a finished one: the chunks on disk are resumable, but
+        # the manifest is not yet a measurement input.
+        print(
+            "incomplete extraction: re-run the same command to resume; the "
+            "manifest is only a campaign input once complete=True",
+            file=sys.stderr,
+        )
+        return 2
     return 0
 
 

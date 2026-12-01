@@ -663,6 +663,33 @@ def run_campaign(
     n_pairs = int(PC.N_CONTENT_PAIRS if n_pairs is None else n_pairs)
     max_tokens = int(campaign.get("max_tokens", 512) if max_tokens is None else max_tokens)
 
+    block = {
+        "seed": seed,
+        "windows": [int(w) for w in windows],
+        "distance_grid": [int(d) for d in distance_grid],
+        "n_pairs": n_pairs,
+        "max_tokens": max_tokens,
+        "softmax_max_tokens": softmax_max_tokens,
+        "with_softmax": with_softmax,
+    }
+    if existing is not None:
+        # ``--resume`` retries rows of *this* campaign.  A different seed, grid
+        # or token budget is a new campaign, and splicing its rows into an old
+        # artifact would leave one top-level block describing two experiments.
+        previous = existing.get("campaign")
+        if not isinstance(previous, dict):
+            raise ValueError(
+                "resume refused: the existing artifact has no campaign block, so "
+                "its rows were not measured under this pre-registration"
+            )
+        for key, value in block.items():
+            if previous.get(key) != value:
+                raise ValueError(
+                    f"resume refused: the existing artifact was measured with "
+                    f"{key}={previous.get(key)!r}, this run uses {value!r}; a "
+                    "changed campaign block is a new campaign, not a resume"
+                )
+
     wanted = set(model_ids) if model_ids is not None else None
     if wanted is None:
         # Default means "the pre-registered baseline set", not "everything that
@@ -722,17 +749,7 @@ def run_campaign(
 
     return {
         "schema": SCHEMA,
-        "campaign": {
-            "seed": seed,
-            "windows": [int(w) for w in windows],
-            "distance_grid": [int(d) for d in distance_grid],
-            "n_pairs": n_pairs,
-            "max_tokens": max_tokens,
-            "softmax_max_tokens": softmax_max_tokens,
-            "with_softmax": with_softmax,
-            "dtype": dtype,
-            "device": device,
-        },
+        "campaign": {**block, "dtype": dtype, "device": device},
         "models": rows,
         "n_models": len(rows),
         "n_errors": sum(1 for row in rows if row["status"] == "error"),

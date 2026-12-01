@@ -50,7 +50,7 @@ geometry disagrees with its `expected` block.
 | `EleutherAI/pythia-160m` | 160M | baseline | flat | baseline | partial RoPE (25%), the dilution reference |
 | `JackFram/llama-160m` | 160M | baseline | flat | baseline | full RoPE, no GQA |
 | `HuggingFaceTB/SmolLM-135M` | 135M | baseline | flat | baseline | full RoPE with 3 KV groups |
-| `EleutherAI/pythia-410m-deduped` | 410M | scale-cheap | flat | planned | cheapest scale point with a public SAE |
+| `EleutherAI/pythia-410m-deduped` | 410M | scale-cheap | flat | planned | cheapest scale point with a public SAE; partial RoPE (25%) |
 | `Qwen/Qwen3-8B-Base` | 8.0B | QK-norm scale | flat | planned | ungated, 32 query / 8 KV heads, QK-norm, theta 1e6 |
 | `google/gemma-2-2b` | 2.0B | Gemma Scope | flat | blocked-gated | license not accepted; softcap 50, no QK-norm |
 | `google/gemma-3-4b-pt` | 4.0B | QK-norm scale | gemma3 | blocked-gated | nested text tower, dual RoPE, sliding 1024; adapter ready, license manual |
@@ -249,7 +249,13 @@ measurement program.
   SHA-256 per chunk, prompt hashes in the manifest, layer-level resume, and the
   per-layer frequency ladders. The extracted manifest is a first-class campaign
   adapter (`adapter: "extracted"`), so a TPU run and a live checkpoint produce
-  the same measurement shape.
+  the same measurement shape. `--smoke` captures two layers and eight tokens
+  from one prompt, which is the cheapest way to prove the XLA path before a
+  multi-hour extraction; a partial run exits `2` and prints `complete=False`, so
+  a scheduler cannot mistake resumable chunks for a finished manifest. The
+  resume key covers the token budget and the ladder as well as the checkpoint,
+  because reusing an eight-token smoke chunk in a 512-token run would describe a
+  different experiment.
 - **`own_model.py`** loads a `train.py` checkpoint and exposes the trainer's
   `capture["pre_rope"]` tensors through the same `HeadVectors` interface. The
   model is not a Hugging Face checkpoint; the loader is the only new adapter.

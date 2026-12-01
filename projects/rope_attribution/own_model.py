@@ -48,7 +48,7 @@ __all__ = [
     "own_config_facts",
 ]
 
-SCHEMA = "rope_attribution/own-model/v1"
+SCHEMA = "rope_attribution/train-checkpoint/v1"
 
 REQUIRED_CONFIG_KEYS = ("dim", "n_heads", "head_dim", "n_layers", "ffn", "vocab", "ctx")
 
@@ -87,10 +87,9 @@ def read_checkpoint(path: str | Path) -> dict:
     payload = torch.load(Path(path), map_location="cpu", weights_only=False)
     if not isinstance(payload, dict):
         raise ValueError(f"{path} does not contain a checkpoint object")
-    if payload.get("format") != "rope_attribution/train-checkpoint/v1":
+    if payload.get("format") != SCHEMA:
         raise ValueError(
-            f"{path}: format is {payload.get('format')!r}, expected "
-            "'rope_attribution/train-checkpoint/v1'"
+            f"{path}: format is {payload.get('format')!r}, expected {SCHEMA!r}"
         )
     missing = [key for key in ("config", "model", "step", "n_params") if key not in payload]
     if missing:

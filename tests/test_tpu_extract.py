@@ -15,6 +15,18 @@ Mutation verdicts
   without checking the recorded hash.
 * ``test_per_layer_ladders_survive_the_round_trip`` fails if Gemma 3's two
   ladders collapse to one in the manifest or in the extracted shim.
+* ``test_resume_refuses_a_different_token_budget`` fails if ``max_tokens``
+  leaves the resume key, because a smoke run's eight-token chunks are then
+  reused by a 512-token extraction and the manifest still says ``complete``.
+* ``test_resume_refuses_a_changed_ladder`` fails if the ladder leaves the
+  resume key, because a manifest written by an older frequency computation is
+  silently carried forward and the measurement divides by a stale ladder.
+* ``test_the_cli_reports_an_incomplete_extraction`` fails if a partial run
+  exits zero, because a scheduler then treats resumable chunks as a finished
+  artifact.
+* ``test_a_partial_rope_extraction_keeps_its_rotated_fraction`` fails if the
+  extracted shim assumes full RoPE, because a Pythia manifest then reports
+  ``partial_rotary_factor = 1.0`` and the row fails its registry check.
 """
 
 from __future__ import annotations
@@ -24,6 +36,7 @@ import json
 import numpy as np
 import pytest
 import torch
+from rope_attribution import law_campaign as LC
 from rope_attribution import real_model as RM
 from rope_attribution import tpu_extract as TX
 
@@ -117,6 +130,30 @@ def test_resume_refuses_a_different_prompt_list(tmp_path) -> None:
         TX.extract_from_loaded(loaded, ["different"], tmp_path, max_tokens=5)
 
 
+def test_resume_refuses_a_different_token_budget(tmp_path) -> None:
+    loaded = _tiny_llama()
+    TX.extract_from_loaded(loaded, ["hello"], tmp_path, max_tokens=5)
+    with pytest.raises(RuntimeError, match="max_tokens"):
+        TX.extract_from_loaded(loaded, ["hello"], tmp_path, max_tokens=3)
+
+
+def test_resume_refuses_a_changed_ladder(tmp_path) -> None:
+    loaded = _tiny_llama()
+    TX.extract_from_loaded(loaded, ["hello"], tmp_path, max_tokens=5)
+    path = tmp_path / "manifest.json"
+    manifest = json.loads(path.read_text())
+    manifest["freqs_by_layer"][0][0] *= 2.0
+    path.write_text(json.dumps(manifest))
+    with pytest.raises(RuntimeError, match="freqs_by_layer"):
+        TX.extract_from_loaded(loaded, ["hello"], tmp_path, max_tokens=5)
+
+
+def test_the_cli_reports_an_incomplete_extraction(monkeypatch, tmp_path) -> None:
+    partial = {"complete": False, "chunks": [], "n_layers": 2}
+    monkeypatch.setattr(TX, "extract", lambda *args, **kwargs: partial)
+    assert TX.main(["--model", "tiny/llama", "--out", str(tmp_path)]) == 2
+
+
 def test_extracted_load_has_the_registry_shape(tmp_path) -> None:
     loaded = _tiny_llama()
     TX.extract_from_loaded(loaded, ["hello"], tmp_path, max_tokens=5)
@@ -124,12 +161,31 @@ def test_extracted_load_has_the_registry_shape(tmp_path) -> None:
     report = RM.validate_config(extracted.model)
     assert report["config_matches_checkpoint"] is True
     assert report["rope_dim"] == 8
-    facts = __import__(
-        "rope_attribution.law_campaign", fromlist=["config_facts"]
-    ).config_facts(extracted.model)
+    facts = LC.config_facts(extracted.model)
     assert facts["model_type"] == "llama"
     assert facts["head_dim"] == 8
     assert facts["num_key_value_heads"] == 2
+
+
+def test_a_partial_rope_extraction_keeps_its_rotated_fraction(tmp_path) -> None:
+    transformers = pytest.importorskip("transformers")
+    cfg = transformers.GPTNeoXConfig(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        rotary_pct=0.25,
+        max_position_embeddings=32,
+    )
+    model = transformers.GPTNeoXForCausalLM(cfg).eval()
+    loaded = RM.Loaded("tiny/pythia", model, StubTokenizer())
+    TX.extract_from_loaded(loaded, ["hello"], tmp_path, max_tokens=5)
+    extracted = TX.extracted_loaded(tmp_path / "manifest.json")
+    facts = LC.config_facts(extracted.model)
+    assert facts["partial_rotary_factor"] == pytest.approx(0.25)
+    assert facts["head_dim"] == 8
+    assert RM.validate_config(extracted.model)["config_matches_checkpoint"] is True
 
 
 def test_an_unknown_text_is_refused(tmp_path) -> None:
