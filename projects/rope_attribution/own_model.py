@@ -75,7 +75,14 @@ class OwnConfig(SimpleNamespace):
 
 
 def read_checkpoint(path: str | Path) -> dict:
-    """Read a training checkpoint, refusing a foreign format."""
+    """Read a training checkpoint, refusing a foreign format.
+
+    The payload includes the config alongside the tensors, so the loader uses
+    ``weights_only=False``. That is safe only because the file is produced by
+    this repository's own trainer and is read from the local filesystem; do not
+    point this function at an untrusted download. The format tag is checked
+    before any tensor is touched.
+    """
     torch = _require_torch()
     payload = torch.load(Path(path), map_location="cpu", weights_only=False)
     if not isinstance(payload, dict):

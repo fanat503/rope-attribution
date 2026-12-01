@@ -109,6 +109,25 @@ python -m projects.rope_attribution.seed_variance # + results/usefulness_seeds.j
 python -m projects.rope_attribution.agreement     # results/agreement.json
 ```
 
+The campaign runner ties those measurements to a pinned registry and one loaded
+checkpoint:
+
+```bash
+python -m projects.rope_attribution.law_campaign --plan
+python -m projects.rope_attribution.law_campaign --out results/law_campaign.json
+python scripts/check_campaign_drift.py results/law_campaign.json fresh.json
+```
+
+`--plan` prints the registry row, the resolved revision, the expected geometry
+and the memory estimate without loading anything. A default run covers only the
+`baseline` rows; `planned` and `blocked-*` checkpoints need an explicit
+`--models` request. The weekly and on-demand
+`.github/workflows/campaign-drift.yml` job re-measures the baselines and compares
+them with the committed artifact. On a TPU, `tpu_extract.py` captures the
+pre-RoPE Q/K vectors and the per-layer ladders into a resumable manifest; the
+campaign measures the extracted arrays through the same adapter
+(`adapter: "extracted"`).
+
 The two artifacts that carry the structural claims - `measurements.json` and
 `statistics.json` - are recomputed by the test suite on every run and compared
 with the committed copies value by value: floats must agree to a relative
@@ -132,9 +151,13 @@ utility, and none of its numbers is a paper claim; the repository commit does
 not include its scratch outputs.
 
 `real_model.py --model google/gemma-2b --no-gpt2-check` is the intended
-open-Gemma path; gated checkpoints need a Hugging Face token. Gemma 2/3 apply QK
-normalization after the query/key projections, so `collect_head_vectors` refuses
-them rather than measuring the wrong tensor. Gemma 4 is refused earlier, on the
+open-Gemma path; gated checkpoints need a Hugging Face token. QK normalization
+is supported: `collect_head_vectors` applies the checkpoint's own per-head norm
+after the projection and before RoPE, so the captured tensor is the one the
+window law describes. Gemma 3 has a dedicated adapter (`gemma3.py`): it extracts
+the text tower, reads the two per-layer ladders from the rotary buffers (10k
+sliding, 1M full with linear scaling 8), and keeps the same QK-norm capture
+order. Gemma 4 is refused earlier, on the
 config alone and before any weights are fetched: its text tower nests
 `rope_parameters` under `full_attention`/`sliding_attention`, rotates 128 of 512
 channels in full-attention layers but all 256 in sliding ones, and in the 31B

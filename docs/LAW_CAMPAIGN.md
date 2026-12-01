@@ -53,9 +53,9 @@ geometry disagrees with its `expected` block.
 | `EleutherAI/pythia-410m-deduped` | 410M | scale-cheap | flat | planned | cheapest scale point with a public SAE |
 | `Qwen/Qwen3-8B-Base` | 8.0B | QK-norm scale | flat | planned | ungated, 32 query / 8 KV heads, QK-norm, theta 1e6 |
 | `google/gemma-2-2b` | 2.0B | Gemma Scope | flat | blocked-gated | license not accepted; softcap 50, no QK-norm |
-| `google/gemma-3-4b-pt` | 4.0B | QK-norm scale | gemma3 | blocked-adapter | nested text tower, dual RoPE, sliding 1024; adapter missing |
+| `google/gemma-3-4b-pt` | 4.0B | QK-norm scale | gemma3 | blocked-gated | nested text tower, dual RoPE, sliding 1024; adapter ready, license manual |
 | `meta-llama/Llama-3.1-8B` | 8.0B | scale | flat | blocked-gated | license not accepted; no QK-norm, theta 500k |
-| `local:train_303m` | 303M | own model | own | blocked-adapter | no loader yet; filled after the TPU run |
+| `local:train_303m` | 303M | own model | own | blocked-checkpoint | loader ready; checkpoint comes from the TPU run |
 
 `planned` entries are not run by a default invocation. They are promoted to
 `baseline` only after their first successful campaign artifact, so a default
@@ -64,9 +64,12 @@ run cannot pull a gated 8B checkpoint or an adapter that does not exist. A
 a request to test the blocker, not a promise that it runs.
 
 The 8B rows need either TPU extraction or sharded bf16. Local float32 loading
-is not an option: 8B float32 is about 32 GB against roughly 14 GB free. The
-campaign therefore runs the 135M--410M rows locally and records the 8B rows as
-`blocked` until the extraction path exists.
+is not an option: 8B float32 is about 32 GB against roughly 14 GB free.
+`tpu_extract.py` implements the extraction path and a 1D FSDP shard; its XLA
+branch has not yet run on a real TPU, so the 8B rows stay `blocked` until it
+does. `--shard tp` is refused by design: tensor parallelism needs a different
+placement per projection, and guessing it would produce wrong numbers rather
+than a slow run.
 
 ## 3. Texts, tokens and seeds
 
@@ -231,3 +234,37 @@ with a float32 BLAS reduction order that changed between the hosts that
 produced the two artifacts. The paper keeps the committed canonical values;
 this artifact is a replication, not a replacement. Bit equality would require
 pinning the BLAS and the thread count, which the artifact does not do.
+
+## 11. Pre-campaign tooling
+
+Five pieces make the next rows a data-entry exercise rather than a new
+measurement program.
+
+- **`law_campaign.py`** is the single runner. It validates the registry, checks
+  the loaded geometry against `expected`, loads each checkpoint once, records
+  provenance, and writes strict JSON. `--plan` answers "what would run" without
+  downloading; `--resume` keeps successful rows and retries only the rest; the
+  memory guard refuses a load that would not fit.
+- **`tpu_extract.py`** captures pre-RoPE Q/K vectors layer by layer, with a
+  SHA-256 per chunk, prompt hashes in the manifest, layer-level resume, and the
+  per-layer frequency ladders. The extracted manifest is a first-class campaign
+  adapter (`adapter: "extracted"`), so a TPU run and a live checkpoint produce
+  the same measurement shape.
+- **`own_model.py`** loads a `train.py` checkpoint and exposes the trainer's
+  `capture["pre_rope"]` tensors through the same `HeadVectors` interface. The
+  model is not a Hugging Face checkpoint; the loader is the only new adapter.
+- **`gemma3.py`** extracts the text tower of a Gemma 3 checkpoint, keeps the
+  per-type ladders (10k sliding, 1M full with linear scaling 8), and captures
+  after the model's own QK-norm and before RoPE. Gemma 3 is measurable; the
+  remaining blocker is the manual license.
+- **`configs/prompts.json`** pins the SHA-256 of every prompt and long text, so
+  a text edit is a new campaign version rather than a silent change. The
+  registry and the prompt manifest are checked by the test suite.
+
+The drift gate is separate from the per-push CI. `scripts/check_campaign_drift.py`
+compares a fresh artifact with the committed one on the campaign block, the
+model set, the head counts and nine headline numbers, with a tolerance far below
+the pre-registered decision bands. `.github/workflows/campaign-drift.yml` runs
+that comparison weekly and on demand; a red job means the code or a pinned
+checkpoint moved under a published number, not that the artifact should be
+regenerated to make it green.
