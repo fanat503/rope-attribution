@@ -203,10 +203,10 @@ that stage. `--pipeline-hbm-gb` defaults to 16.0 (v5e per chip);
 and does **not** call `xm.xla_device()` before `xmp.spawn`: initialising the
 XLA runtime in the parent and then spawning eight workers is an avoidable
 failure mode. After `xm.xla_device()`, each worker reads
-`xm.get_memory_info()["bytes_limit"]` and refuses its stage if the actual limit
-is smaller than the plan assumed; the error marker then aborts its downstream
-stages. If the query is unavailable, the configured limit is used and the plan
-says so.
+`xm.get_memory_info()["bytes_limit"]` and re-checks `peak_bytes[rank]` against
+the smaller of that value and the plan's `hbm_bytes`; a stage that does not fit
+is refused and its error marker aborts the downstream stages. If the query is
+unavailable, the configured limit is used and the plan says so.
 
 **Rope-type gate before download.** The plan also refuses a config this
 adapter cannot represent as a pure rotation: a flat `rope_parameters` block
