@@ -22,6 +22,7 @@
 - Commit with explicit paths only; never `git add -A`. One commit per task, after its tests and lint pass.
 - No paper changes and no new paper number: the sharding work produces no new measurement.
 - The own 303M checkpoint is out of scope; `--shard pipeline` refuses a `local:` model id.
+- Architecture scope is fixed: Llama/SmolLM/own-303M-like, Pythia/GPT-NeoX, Qwen3, Gemma 2 and Gemma 3. Pure RoPE only: flat `default` (including a partial width such as Pythia's 25%) and per-layer `default`/`linear` (Gemma 3). Flat `llama3`, YaRN, dynamic/NTK, LongRoPE, flat `linear`, per-layer partial rotation and non-RoPE models are refused. Mistral/Mixtral and a Llama-3.1/YaRN adapter are separate cards, not part of this plan.
 
 ## Review Focus
 
