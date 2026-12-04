@@ -389,9 +389,9 @@ def expected_geometry(
     This mirrors ``tpu_extract._expected_manifest`` without reading the
     checkpoint.  The rotary class is instantiated from the config on CPU, the
     same construction ``build_stage`` uses, so the rebuilt ladders are
-    bit-identical.  A flat model records its declared theta and no
-    ``layer_types``; a per-layer model records ``theta=None`` and the config's
-    layer list.
+    bit-identical.  Both branches record ``layer_types`` exactly as the manifest
+    does (``list(config.layer_types) or None``); a flat model records its
+    declared theta, a per-layer model records ``theta=None``.
     """
     attns = RM.attention_modules(model)
     if not attns:
@@ -405,15 +405,12 @@ def expected_geometry(
 
     rp = dict(getattr(config, "rope_parameters", None) or {})
     per_layer = any(isinstance(value, dict) for value in rp.values())
+    layer_types = list(getattr(config, "layer_types", None) or []) or None
     if per_layer:
         partial = 1.0
-        layer_types: list[str] | None = list(
-            getattr(config, "layer_types", None) or []
-        )
         rope_theta: float | None = None
     else:
         partial = float(rp.get("partial_rotary_factor", 1.0))
-        layer_types = None
         rope_theta = float(rp.get("rope_theta", 10000.0))
     rope_dim = int(head_dim * partial)
 

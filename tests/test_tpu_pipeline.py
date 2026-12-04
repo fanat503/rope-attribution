@@ -35,6 +35,11 @@ mutation breaks:
   ``n_heads=1`` or omitting ``freqs_by_layer`` breaks the assertions on the
   geometry and the per-layer ladder.  The plan is only comparable to the
   stage's manifest if it is read from the model, not guessed.
+* ``test_expected_geometry_keeps_flat_layer_types``: reverting the flat branch
+  to ``layer_types = None`` fails this test because it compares the exact field
+  ``run_stage`` will compare via ``run_key``.  A flat model with a non-empty
+  ``layer_types`` (Gemma 2, Qwen3, SmolLM3) would otherwise produce a different
+  expected block and a different run key than the live manifest.
 * ``test_plan_payload_round_trips_and_rejects_tampering``: omitting
   ``capture_layers`` fails the explicit assertion, and hashing the payload
   including ``plan_sha256`` makes ``read_plan`` unable to reproduce the digest,
@@ -50,7 +55,12 @@ import pytest
 import torch
 from rope_attribution import pipeline as P
 from rope_attribution import real_model as RM
-from transformers import LlamaConfig, LlamaForCausalLM
+from transformers import (
+    LlamaConfig,
+    LlamaForCausalLM,
+    Qwen3Config,
+    Qwen3ForCausalLM,
+)
 
 
 def test_plan_ranges_cover_every_layer_once():
@@ -146,6 +156,25 @@ def test_expected_geometry_reads_the_model_geometry():
     assert got["head_dim"] == 8 and got["qk_norm"] is False
     assert len(got["freqs_by_layer"]) == 2
     assert got["prompt_sha256"] == ["a"]
+
+
+def test_expected_geometry_keeps_flat_layer_types():
+    config = Qwen3Config(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        max_position_embeddings=32,
+    )
+    model = Qwen3ForCausalLM(config).eval()
+    got = P.expected_geometry(
+        model, config, model_id="tiny/qwen3", revision=None,
+        prompt_sha256=["a"], max_tokens=5, adapter="flat")
+    assert got["layer_types"] == list(config.layer_types)
+    assert got["layer_types"] is not None
 
 
 def test_plan_payload_round_trips_and_rejects_tampering(tmp_path):
