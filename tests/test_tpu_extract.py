@@ -27,16 +27,25 @@ Mutation verdicts
 * ``test_a_partial_rope_extraction_keeps_its_rotated_fraction`` fails if the
   extracted shim assumes full RoPE, because a Pythia manifest then reports
   ``partial_rotary_factor = 1.0`` and the row fails its registry check.
+* ``test_safetensors_source_reads_only_requested_keys`` detects two mutations.
+  Opening a shard in ``__init__`` or ``names`` (ignoring the index) makes
+  ``opened`` name both shards.  Reading every tensor in the owning shard rather
+  than the requested key leaves ``opened`` correct but makes ``requested``
+  contain every key in that shard.  A stage must read only the tensors it
+  keeps, so the index maps names to shards without touching the data and
+  ``tensor`` asks the handle for exactly one name.
 """
 
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
 from rope_attribution import law_campaign as LC
+from rope_attribution import pipeline as P
 from rope_attribution import real_model as RM
 from rope_attribution import tpu_extract as TX
 
@@ -244,3 +253,60 @@ def test_backend_info_is_json_safe() -> None:
     info = TX.backend_info()
     assert info["backend"] in ("cpu", "xla")
     json.dumps(info)
+
+
+def test_safetensors_source_reads_only_requested_keys(tmp_path, monkeypatch):
+    # Save a tiny Llama as two shards plus model.safetensors.index.json.
+    from safetensors.torch import save_file
+
+    state = _tiny_llama().model.state_dict()
+    shards = {
+        "model-00001-of-00002.safetensors": {
+            name: tensor for name, tensor in state.items()
+            if not name.startswith("model.layers.1.")
+        },
+        "model-00002-of-00002.safetensors": {
+            name: tensor for name, tensor in state.items()
+            if name.startswith("model.layers.1.")
+        },
+    }
+    weight_map = {}
+    for filename, tensors in shards.items():
+        save_file(tensors, str(tmp_path / filename))
+        weight_map.update({name: filename for name in tensors})
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": 0}, "weight_map": weight_map})
+    )
+
+    opened = []
+    requested = []
+    real = P._open_safetensors
+
+    class SpyHandle:
+        def __init__(self, handle):
+            self._handle = handle
+            self._entered = None
+
+        def __enter__(self):
+            self._entered = self._handle.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._handle.__exit__(*exc)
+
+        def keys(self):
+            return self._entered.keys()
+
+        def get_tensor(self, name):
+            requested.append(name)
+            return self._entered.get_tensor(name)
+
+    def spy_open(path):
+        opened.append(Path(path).name)
+        return SpyHandle(real(path))
+
+    monkeypatch.setattr(P, "_open_safetensors", spy_open)
+    weights = P.SafetensorsWeights(tmp_path, dtype=torch.float32)
+    weights.tensor("model.layers.0.self_attn.q_proj.weight")
+    assert opened == ["model-00001-of-00002.safetensors"]
+    assert requested == ["model.layers.0.self_attn.q_proj.weight"]

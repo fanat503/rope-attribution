@@ -32,6 +32,15 @@ stage 0 and excludes the LM head and the final norm, which the forward deletes.
 class ``build_stage`` uses, so the plan's ``freqs_by_layer`` is bit-identical to
 the stage's.  ``plan_payload``/``write_plan``/``read_plan`` serialise the plan as
 canonical JSON with a SHA-256 over everything but the digest itself.
+
+``build_stage`` materialises exactly one contiguous stage.  It builds the family
+wrapper on ``meta`` so no checkpoint tensor is allocated, keeps the full decoder
+layer list (replacing remote layers with a pass-through) so families that key
+their attention mask by the global layer index keep working, rebuilds the rotary
+ladder from the config, and loads only the stage's own tensors.
+``DictWeights`` and ``SafetensorsWeights`` are the two sources;
+``resolve_weight`` maps a wrapper name through the multimodal prefixes and never
+skips a missing one.
 """
 
 from __future__ import annotations
@@ -44,9 +53,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 import numpy as np
+import torch
+from torch import nn
 
 from rope_attribution import real_model as RM
 
@@ -285,6 +296,324 @@ def check_rope_type(config: Any) -> None:
             f"rope_parameters uses unsupported rope_type {rope_type!r}; only "
             "'default' is a pure rotation"
         )
+
+
+class Weights(Protocol):
+    """A name-indexed source of checkpoint tensors."""
+
+    def names(self) -> set[str]:
+        """Every tensor name the source can serve."""
+
+    def tensor(self, name: str) -> Any:
+        """The tensor called ``name``, cast to the source's dtype."""
+
+
+class DictWeights:
+    """A weight source backed by an in-memory state dict."""
+
+    def __init__(self, state: Mapping[str, Any], *, dtype: Any) -> None:
+        self._state = dict(state)
+        self._dtype = dtype
+
+    def names(self) -> set[str]:
+        return set(self._state)
+
+    def tensor(self, name: str) -> Any:
+        return self._state[name].to(self._dtype)
+
+
+def _open_safetensors(path: str | Path) -> Any:
+    """Open one safetensors file for reading, without loading its tensors."""
+    from safetensors import safe_open
+
+    return safe_open(str(path), framework="pt", device="cpu")
+
+
+class SafetensorsWeights:
+    """A weight source over a safetensors file, index or shard directory.
+
+    With ``model.safetensors.index.json`` present the name-to-shard map comes
+    from the index alone: no shard is opened in ``__init__`` or :meth:`names`,
+    and :meth:`tensor` opens only the shard that owns the name.  Without an
+    index every ``*.safetensors`` header is read once to build the map; the
+    tensor data is still read on demand.
+    """
+
+    def __init__(self, path: str | Path, *, dtype: Any) -> None:
+        self._dtype = dtype
+        self._by_name = self._map_names(Path(path))
+        self._names: set[str] | None = None
+
+    @staticmethod
+    def _map_names(path: Path) -> dict[str, Path]:
+        if path.is_dir():
+            index = path / "model.safetensors.index.json"
+            if index.exists():
+                data = json.loads(index.read_text(encoding="utf-8"))
+                return {
+                    name: path / shard
+                    for name, shard in data["weight_map"].items()
+                }
+            files = sorted(path.glob("*.safetensors"))
+        else:
+            files = [path]
+        mapping: dict[str, Path] = {}
+        for shard in files:
+            with _open_safetensors(shard) as handle:
+                for name in list(handle.keys()):
+                    mapping[name] = shard
+        return mapping
+
+    def names(self) -> set[str]:
+        if self._names is None:
+            self._names = set(self._by_name)
+        return self._names
+
+    def tensor(self, name: str) -> Any:
+        with _open_safetensors(self._by_name[name]) as handle:
+            return handle.get_tensor(name).to(self._dtype)
+
+
+def resolve_weight(weights: Weights, name: str) -> Any:
+    """The tensor for ``name``, trying the multimodal wrapper prefixes.
+
+    A ``model.`` name may be stored under ``model.language_model.`` or
+    ``language_model.`` by a conditional-generation checkpoint.  A name that
+    resolves nowhere raises ``RuntimeError`` with every candidate, so a missing
+    shard cannot be mistaken for a tensor the stage does not need.
+    """
+    candidates = [name]
+    if name.startswith("model."):
+        rest = name[len("model."):]
+        candidates += [
+            f"model.language_model.{rest}",
+            f"language_model.{rest}",
+        ]
+    available = weights.names()
+    for candidate in candidates:
+        if candidate in available:
+            return weights.tensor(candidate)
+    raise RuntimeError(
+        f"missing weight {name!r}; tried "
+        + ", ".join(repr(candidate) for candidate in candidates)
+    )
+
+
+class SkipLayer(nn.Module):
+    """A placeholder that passes the residual stream through unchanged.
+
+    It keeps ``base.layers`` full length, so a family that selects its attention
+    mask by list position (Gemma 2/3) still sees the checkpoint's global layer
+    index.
+    """
+
+    def forward(self, hidden_states: Any, *args: Any, **kwargs: Any) -> Any:
+        return hidden_states
+
+
+@dataclass
+class Stage:
+    """One materialised contiguous decoder stage.
+
+    ``model`` is the family wrapper, ``base`` its decoder tower, and
+    ``real_layers`` maps the checkpoint's global layer index to the layer module
+    that still holds weights.  Every other entry of ``base.layers`` is a
+    :class:`SkipLayer`.  ``lo``/``hi`` are the half-open layer range and
+    ``device`` is where every tensor was moved.
+    """
+
+    model: Any
+    base: Any
+    real_layers: dict[int, Any]
+    config: Any
+    lo: int
+    hi: int
+    device: Any
+
+
+def meta_model(config: Any, dtype: Any) -> Any:
+    """A family wrapper whose every parameter and buffer lives on ``meta``.
+
+    Gemma 3 is built as its text-only causal LM; its multimodal config is
+    unwrapped to ``text_config`` first.  Every other family goes through
+    ``AutoModelForCausalLM`` in eager attention, which is the implementation the
+    capture assumes.
+    """
+    from transformers import AutoModelForCausalLM, Gemma3ForCausalLM
+
+    text_config = getattr(config, "text_config", None)
+    if text_config is None:
+        text_config = config
+    model_type = str(getattr(text_config, "model_type", ""))
+    with torch.device("meta"):
+        if model_type in ("gemma3", "gemma3_text"):
+            return Gemma3ForCausalLM(text_config)
+        return AutoModelForCausalLM.from_config(
+            text_config, attn_implementation="eager", dtype=dtype
+        )
+
+
+def _move_to(model: Any, device: Any) -> Any:
+    """Move a built stage's every tensor to ``device`` and return the model."""
+    model.to(device)
+    return model
+
+
+def build_stage(
+    weights: Weights,
+    config: Any,
+    lo: int,
+    hi: int,
+    *,
+    device: Any,
+    dtype: Any,
+    planned_bytes: int | None = None,
+) -> Stage:
+    """Materialise layer range ``[lo, hi)`` with only its local weights.
+
+    The wrapper is built on ``meta``, so the checkpoint is never allocated
+    twice.  The decoder layer list keeps its full length: layers outside the
+    range become :class:`SkipLayer`, which preserves any mask selection keyed by
+    global layer index.  The final norm becomes ``Identity`` (the stage's output
+    is pre-norm), the LM head and, for ``lo > 0``, the embedding are dropped, and
+    the rotary module is rebuilt from the config.  Each kept module is loaded
+    from its own ``state_dict()`` keys, so persistent buffers are requested and
+    non-persistent ones such as Gemma's ``embed_scale`` are not looked up in the
+    checkpoint.
+
+    The build refuses a name the source cannot serve, any tensor left on
+    ``meta``, any tensor not on ``device``, a ``real_layers`` map that is not
+    exactly ``lo..hi-1``, more parameter bytes than ``planned_bytes``, and a
+    failed ``validate_config`` rotary-ladder check.
+    """
+    wrapper = meta_model(config, dtype)
+    base = base_model(wrapper)
+    names = {id(module): name for name, module in wrapper.named_modules()}
+    layers = base.layers
+    if not 0 <= lo < hi <= len(layers):
+        raise ValueError(
+            f"stage [{lo}, {hi}) is not a non-empty slice of the "
+            f"{len(layers)} decoder layers"
+        )
+    real_layers = {index: layers[index] for index in range(lo, hi)}
+    embed_name = ""
+    embed_module = None
+    if lo == 0:
+        embed_module = embedding(base)
+        embed_name = names[id(embed_module)]
+
+    for index in range(len(layers)):
+        if index not in real_layers:
+            layers[index] = SkipLayer()
+
+    norm_name = _first_module(base, _FINAL_NORM_ATTRS, "final norm")[0]
+    setattr(base, norm_name, nn.Identity())
+    if hasattr(wrapper, "lm_head"):
+        wrapper.lm_head = None
+    if hasattr(wrapper, "embed_out"):
+        wrapper.embed_out = None
+    if lo > 0:
+        embed_attr = _first_module(base, _EMBEDDING_ATTRS, "embedding")[0]
+        setattr(base, embed_attr, None)
+
+    old_rotary = RM.find_rotary(wrapper)
+    if old_rotary is None:
+        raise RuntimeError(
+            f"{type(wrapper).__name__} has no rotary module to rebuild"
+        )
+    rotary_path = names[id(old_rotary)]
+    parent_path, _, leaf = rotary_path.rpartition(".")
+    parent = wrapper.get_submodule(parent_path) if parent_path else wrapper
+    setattr(parent, leaf, type(old_rotary)(config))
+
+    modules = []
+    if embed_module is not None:
+        modules.append((embed_name, embed_module))
+    for index in range(lo, hi):
+        module = layers[index]
+        modules.append((names[id(module)], module))
+    for prefix, module in modules:
+        state = {
+            key: resolve_weight(weights, f"{prefix}.{key}")
+            for key in module.state_dict()
+        }
+        loaded = module.load_state_dict(state, strict=False, assign=True)
+        if loaded.missing_keys or loaded.unexpected_keys:
+            raise RuntimeError(
+                f"{prefix}: missing {list(loaded.missing_keys)}, unexpected "
+                f"{list(loaded.unexpected_keys)}"
+            )
+
+    if embed_module is not None and hasattr(embed_module, "scalar_embed_scale"):
+        embed_module.embed_scale = torch.tensor(
+            float(embed_module.scalar_embed_scale),
+            dtype=embed_module.weight.dtype,
+        )
+
+    stranded = [
+        name
+        for name, tensor in wrapper.named_parameters()
+        if tensor.device.type == "meta"
+    ]
+    stranded += [
+        name
+        for name, tensor in wrapper.named_buffers()
+        if tensor.device.type == "meta"
+    ]
+    if stranded:
+        raise RuntimeError(
+            f"stage [{lo}, {hi}) still has {len(stranded)} tensor(s) on meta "
+            "after loading; refusing a partly materialised stage"
+        )
+
+    _move_to(wrapper, device)
+    wrapper.eval()
+    wrapper.requires_grad_(False)
+
+    target = torch.device(device)
+    misplaced = [
+        name
+        for name, tensor in wrapper.named_parameters()
+        if tensor.device != target
+    ]
+    misplaced += [
+        name
+        for name, tensor in wrapper.named_buffers()
+        if tensor.device != target
+    ]
+    if misplaced:
+        raise RuntimeError(
+            f"stage [{lo}, {hi}) has {len(misplaced)} tensor(s) not on "
+            f"{target}; first: {', '.join(misplaced[:3])}"
+        )
+    expected = set(range(lo, hi))
+    if set(real_layers) != expected:
+        raise RuntimeError(
+            f"stage [{lo}, {hi}) kept layers {sorted(real_layers)}, expected "
+            f"{sorted(expected)}"
+        )
+    actual = int(sum(p.numel() * p.element_size() for p in wrapper.parameters()))
+    if planned_bytes is not None and actual > planned_bytes:
+        raise RuntimeError(
+            f"stage [{lo}, {hi}) materialised {actual} parameter bytes, over "
+            f"the planned {planned_bytes}"
+        )
+    report = RM.validate_config(base)
+    if report.get("config_matches_checkpoint") is not True:
+        raise RuntimeError(
+            f"stage [{lo}, {hi}) failed the rotary ladder check: "
+            f"config_matches_checkpoint="
+            f"{report.get('config_matches_checkpoint')!r}"
+        )
+    return Stage(
+        model=wrapper,
+        base=base,
+        real_layers=real_layers,
+        config=config,
+        lo=lo,
+        hi=hi,
+        device=target,
+    )
 
 
 def _config_int(config: Any, *names: str) -> int:

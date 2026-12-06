@@ -44,6 +44,38 @@ mutation breaks:
   ``capture_layers`` fails the explicit assertion, and hashing the payload
   including ``plan_sha256`` makes ``read_plan`` unable to reproduce the digest,
   so the tamper is either undetected or every honest plan is refused.
+* ``test_meta_model_keeps_every_parameter_on_meta``: building the wrapper
+  outside ``with torch.device("meta")`` materialises every parameter on CPU, so
+  the device assertions fail.  Allocating nothing before the local tensors are
+  chosen is the builder's whole point.
+* ``test_stage_keeps_only_local_decoder_layers``: leaving a non-local layer in
+  place keeps its parameters, so the ``SkipLayer`` and ``real_layers``
+  assertions fail; the stage would also hold weights another worker owns.
+* ``test_stage_preserves_gemma_global_mask_index``: slicing ``base.layers``
+  renumbers the positions the mask is chosen by (Gemma selects
+  ``config.layer_types[i]`` from ``enumerate(self.layers)``), so layer 1 gets
+  the sliding-attention mask instead of the full one and the 12-token
+  comparison is off by order 1.
+* ``test_stage_moves_every_tensor_to_the_device``: removing the single
+  ``_move_to`` call leaves ``moves`` empty and the stage on its loading device,
+  so both the call count and the device assertions fail.
+* ``test_stage_refuses_a_missing_weight``: making ``resolve_weight`` return
+  ``None`` or skip a name it cannot resolve removes the named refusal, so the
+  builder never raises the ``RuntimeError`` that mentions ``q_proj.weight`` and
+  ``pytest.raises(match=...)`` fails.  The ``strict=False`` load is not by
+  itself the detector: ``resolve_weight`` raises first, so relaxing only the
+  post-load missing-key check leaves this test green.  The refusal exists to
+  turn a missing shard into a named error, not a silent zero.
+* ``test_stage_refuses_more_bytes_than_planned``: dropping the ``planned_bytes``
+  comparison lets a stage larger than its budget build, so no ``RuntimeError``
+  matches ``planned``.  The plan is only binding if the build re-checks it.
+* ``test_stage_requests_no_remote_weight``: loading the full state dict (or the
+  LM head) makes the spy see ``layers.0`` or ``lm_head`` names, which are
+  exactly the downloads the sharding plan exists to avoid.
+* ``test_stage_refuses_a_failed_config_validation``: accepting
+  ``config_matches_checkpoint is not True`` removes the refusal, so
+  ``pytest.raises`` fails; the message must say ``rotary ladder`` so the
+  operator sees which check refused the stage.
 """
 
 from __future__ import annotations
@@ -56,6 +88,8 @@ import torch
 from rope_attribution import pipeline as P
 from rope_attribution import real_model as RM
 from transformers import (
+    Gemma2Config,
+    Gemma2ForCausalLM,
     LlamaConfig,
     LlamaForCausalLM,
     Qwen3Config,
@@ -121,6 +155,10 @@ class FixedTokenizer:
 def _tiny_llama():
     model = LlamaForCausalLM(_llama_config()).eval()
     return RM.Loaded("tiny/llama", model, FixedTokenizer(5))
+
+
+def _weights():
+    return P.DictWeights(_tiny_llama().model.state_dict(), dtype=torch.float32)
 
 
 def test_plan_refuses_an_unsupported_rope_type_before_download():
@@ -195,3 +233,104 @@ def test_plan_payload_round_trips_and_rejects_tampering(tmp_path):
     (tmp_path / "plan.json").write_text(json.dumps(written))
     with pytest.raises(ValueError, match="plan_sha256"):
         P.read_plan(tmp_path / "plan.json")
+
+
+def test_meta_model_keeps_every_parameter_on_meta():
+    model = P.meta_model(_llama_config(), torch.float32)
+    assert all(p.device.type == "meta" for p in model.parameters())
+    assert all(b.device.type == "meta" for b in model.buffers())
+
+
+def test_stage_keeps_only_local_decoder_layers():
+    model = _tiny_llama().model
+    stage = P.build_stage(P.DictWeights(model.state_dict(),
+                                        dtype=torch.float32),
+                          model.config, 1, 2, device="cpu",
+                          dtype=torch.float32)
+    assert set(stage.real_layers) == {1}
+    assert isinstance(stage.base.layers[0], P.SkipLayer)
+    assert stage.base.layers[1] is stage.real_layers[1]
+    assert stage.model.lm_head is None
+    assert stage.base.embed_tokens is None
+    assert isinstance(stage.base.norm, torch.nn.Identity)
+
+
+def test_stage_preserves_gemma_global_mask_index():
+    cfg = Gemma2Config(
+        vocab_size=128, hidden_size=32, intermediate_size=64,
+        num_hidden_layers=4, num_attention_heads=4, num_key_value_heads=2,
+        head_dim=8, max_position_embeddings=32,
+        sliding_window=4, sliding_window_pattern=2)
+    full = Gemma2ForCausalLM(cfg).eval()
+    ids = torch.arange(1, 13).unsqueeze(0)
+    states = {}
+    handles = [
+        layer.register_forward_hook(
+            lambda m, args, out, idx=idx: states.__setitem__(
+                idx, out if torch.is_tensor(out) else out[0]))
+        for idx, layer in enumerate(full.model.layers)
+    ]
+    try:
+        full.model(input_ids=ids, use_cache=False, return_dict=True)
+    finally:
+        for handle in handles:
+            handle.remove()
+    stage = P.build_stage(
+        P.DictWeights(full.state_dict(), dtype=torch.float32),
+        cfg, 1, 2, device="cpu", dtype=torch.float32)
+    got = stage.base(
+        inputs_embeds=states[0],
+        position_ids=torch.arange(12).unsqueeze(0),
+        use_cache=False, return_dict=True).last_hidden_state
+    assert torch.allclose(got, states[1], atol=1e-6, rtol=1e-5)
+
+
+def test_stage_moves_every_tensor_to_the_device(monkeypatch):
+    moves = []
+    real = P._move_to
+    monkeypatch.setattr(
+        P, "_move_to",
+        lambda model, device: (moves.append(device), real(model, device))[1])
+    stage = P.build_stage(_weights(), _llama_config(), 0, 2,
+                          device="cpu", dtype=torch.float32)
+    assert moves == ["cpu"]
+    assert all(p.device.type == "cpu" for p in stage.model.parameters())
+    assert all(b.device.type == "cpu" for b in stage.model.buffers())
+
+
+def test_stage_refuses_a_missing_weight():
+    state = _tiny_llama().model.state_dict()
+    del state["model.layers.1.self_attn.q_proj.weight"]
+    with pytest.raises(RuntimeError, match="layers.1.self_attn.q_proj.weight"):
+        P.build_stage(P.DictWeights(state, dtype=torch.float32),
+                      _llama_config(), 0, 2, device="cpu", dtype=torch.float32)
+
+
+def test_stage_refuses_more_bytes_than_planned():
+    with pytest.raises(RuntimeError, match="planned"):
+        P.build_stage(_weights(), _llama_config(), 0, 2,
+                      device="cpu", dtype=torch.float32, planned_bytes=1)
+
+
+def test_stage_requests_no_remote_weight():
+    requested = []
+
+    class Spy(P.DictWeights):
+        def tensor(self, name):
+            requested.append(name)
+            return super().tensor(name)
+
+    state = _tiny_llama().model.state_dict()
+    P.build_stage(Spy(state, dtype=torch.float32), _llama_config(), 1, 2,
+                  device="cpu", dtype=torch.float32)
+    assert any("layers.1." in n for n in requested)
+    assert not any("layers.0." in n or "layers.2." in n for n in requested)
+    assert not any(n.startswith("lm_head") for n in requested)
+
+
+def test_stage_refuses_a_failed_config_validation(monkeypatch):
+    monkeypatch.setattr(RM, "validate_config",
+                        lambda model: {"config_matches_checkpoint": False})
+    with pytest.raises(RuntimeError, match="rotary ladder"):
+        P.build_stage(_weights(), _llama_config(), 0, 2,
+                      device="cpu", dtype=torch.float32)
