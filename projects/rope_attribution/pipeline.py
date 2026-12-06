@@ -28,6 +28,9 @@ re-check is the backstop.
 any weight is downloaded: it sums each decoder layer, charges the embedding to
 stage 0 and excludes the LM head and the final norm, which the forward deletes.
 ``check_rope_type`` refuses a non-pure rotation before that download.
+A multimodal wrapper (Gemma 3's ``Gemma3Config``) is unwrapped to its
+``text_config`` before any of those reads, so the wrapper shape and the text
+shape follow one path and cannot disagree.
 ``expected_geometry`` rebuilds the rotary ladder from the config with the same
 class ``build_stage`` uses, so the plan's ``freqs_by_layer`` is bit-identical to
 the stage's.  ``plan_payload``/``write_plan``/``read_plan`` serialise the plan as
@@ -227,6 +230,12 @@ def _first_module(base: Any, names: Sequence[str], what: str) -> tuple[str, Any]
     )
 
 
+def _text_config(config: Any) -> Any:
+    """The text config of a multimodal wrapper, or ``config`` itself."""
+    text = getattr(config, "text_config", None)
+    return config if text is None else text
+
+
 def base_model(wrapper: Any) -> Any:
     """The decoder tower inside a family wrapper, or ``wrapper`` itself.
 
@@ -260,13 +269,15 @@ def final_norm(base: Any) -> Any:
 def check_rope_type(config: Any) -> None:
     """Refuse a rotary configuration that is not a pure rotation.
 
-    ``rope_parameters`` is read first and ``rope_scaling`` is the fallback.  A
-    flat block is accepted only for ``default``; a per-layer block is accepted
-    only when every entry is an object whose ``rope_type`` is ``default`` or
-    ``linear``.  The error names the offending type, so a caller can report why
-    the checkpoint is out of scope rather than discovering it after the
-    forward.
+    A multimodal wrapper is unwrapped to its ``text_config`` first; the rope
+    block lives on the text tower.  ``rope_parameters`` is read first and
+    ``rope_scaling`` is the fallback.  A flat block is accepted only for
+    ``default``; a per-layer block is accepted only when every entry is an
+    object whose ``rope_type`` is ``default`` or ``linear``.  The error names
+    the offending type, so a caller can report why the checkpoint is out of
+    scope rather than discovering it after the forward.
     """
+    config = _text_config(config)
     block = getattr(config, "rope_parameters", None)
     if not block:
         block = getattr(config, "rope_scaling", None)
@@ -434,16 +445,14 @@ class Stage:
 def meta_model(config: Any, dtype: Any) -> Any:
     """A family wrapper whose every parameter and buffer lives on ``meta``.
 
-    Gemma 3 is built as its text-only causal LM; its multimodal config is
-    unwrapped to ``text_config`` first.  Every other family goes through
+    A multimodal config is unwrapped to ``text_config`` first, so Gemma 3 is
+    built as its text-only causal LM.  Every other family goes through
     ``AutoModelForCausalLM`` in eager attention, which is the implementation the
     capture assumes.
     """
     from transformers import AutoModelForCausalLM, Gemma3ForCausalLM
 
-    text_config = getattr(config, "text_config", None)
-    if text_config is None:
-        text_config = config
+    text_config = _text_config(config)
     model_type = str(getattr(text_config, "model_type", ""))
     with torch.device("meta"):
         if model_type in ("gemma3", "gemma3_text"):
@@ -471,6 +480,10 @@ def build_stage(
 ) -> Stage:
     """Materialise layer range ``[lo, hi)`` with only its local weights.
 
+    A multimodal config is unwrapped to ``text_config`` first, and the stage is
+    built from, rebuilds its rotary ladder from, and records that text config:
+    it is the config the stage actually runs.
+
     The wrapper is built on ``meta``, so the checkpoint is never allocated
     twice.  The decoder layer list keeps its full length: layers outside the
     range become :class:`SkipLayer`, which preserves any mask selection keyed by
@@ -486,6 +499,7 @@ def build_stage(
     exactly ``lo..hi-1``, more parameter bytes than ``planned_bytes``, and a
     failed ``validate_config`` rotary-ladder check.
     """
+    config = _text_config(config)
     wrapper = meta_model(config, dtype)
     base = base_model(wrapper)
     names = {id(module): name for name, module in wrapper.named_modules()}
@@ -639,12 +653,15 @@ def plan_from_model(
 ) -> StagePlan:
     """Plan the stages from a meta model, before any weights are downloaded.
 
-    Every parameter of each decoder layer is charged to that layer, and the
-    embedding is charged to stage 0.  The LM head and the final norm are
-    excluded because the forward deletes them.  Activations are estimated at
-    ``T = max_tokens`` from the hidden width, the attention score matrix and the
-    MLP width.  ``largest`` records the three biggest parameter names per stage.
+    A multimodal config is unwrapped to ``text_config`` first: its width and
+    layer count live on the text tower.  Every parameter of each decoder layer
+    is charged to that layer, and the embedding is charged to stage 0.  The LM
+    head and the final norm are excluded because the forward deletes them.
+    Activations are estimated at ``T = max_tokens`` from the hidden width, the
+    attention score matrix and the MLP width.  ``largest`` records the three
+    biggest parameter names per stage.
     """
+    config = _text_config(config)
     base = base_model(meta_model)
     layers = list(getattr(base, "layers", ()))
     if not layers:
@@ -716,12 +733,16 @@ def expected_geometry(
     """The geometry block a stage must reproduce, read from the live model.
 
     This mirrors ``tpu_extract._expected_manifest`` without reading the
-    checkpoint.  The rotary class is instantiated from the config on CPU, the
-    same construction ``build_stage`` uses, so the rebuilt ladders are
-    bit-identical.  Both branches record ``layer_types`` exactly as the manifest
-    does (``list(config.layer_types) or None``); a flat model records its
-    declared theta, a per-layer model records ``theta=None``.
+    checkpoint.  A multimodal config is unwrapped to ``text_config`` first; every
+    field and the fresh rotary come from the text tower, matching what
+    ``build_stage`` records on ``Stage.config``.  The rotary class is
+    instantiated from the config on CPU, the same construction ``build_stage``
+    uses, so the rebuilt ladders are bit-identical.  Both branches record
+    ``layer_types`` exactly as the manifest does (``list(config.layer_types) or
+    None``); a flat model records its declared theta, a per-layer model records
+    ``theta=None``.
     """
+    config = _text_config(config)
     attns = RM.attention_modules(model)
     if not attns:
         raise RuntimeError(f"{model_id}: no attention modules")

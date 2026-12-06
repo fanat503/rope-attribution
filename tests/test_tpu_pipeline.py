@@ -76,6 +76,20 @@ mutation breaks:
   ``config_matches_checkpoint is not True`` removes the refusal, so
   ``pytest.raises`` fails; the message must say ``rotary ladder`` so the
   operator sees which check refused the stage.
+* ``test_gemma3_multimodal_config_is_unwrapped``: dropping the ``_text_config``
+  unwrap from ``check_rope_type``, ``plan_from_model`` or ``expected_geometry``
+  reads the multimodal wrapper instead of the text tower: the first raises
+  ``config has no rope_parameters``, the second ``config has none of
+  hidden_size, n_embd``, and the third ``AttributeError:
+  'Gemma3Config' object has no attribute 'max_position_embeddings'``, so the
+  text and multimodal calls stop comparing equal.  One checkpoint must gate,
+  plan and measure identically through either config shape.
+* ``test_stage_builds_gemma3_from_text_and_multimodal_configs``: dropping the
+  unwrap from ``build_stage`` passes the multimodal wrapper to
+  ``type(old_rotary)(config)``, so the rotary rebuild raises ``AttributeError:
+  'Gemma3Config' object has no attribute 'max_position_embeddings'`` before a
+  weight is loaded; storing the wrapper on ``Stage.config`` would also make the
+  stage's recorded geometry differ from the config it was built from.
 """
 
 from __future__ import annotations
@@ -90,6 +104,9 @@ from rope_attribution import real_model as RM
 from transformers import (
     Gemma2Config,
     Gemma2ForCausalLM,
+    Gemma3Config,
+    Gemma3ForCausalLM,
+    Gemma3TextConfig,
     LlamaConfig,
     LlamaForCausalLM,
     Qwen3Config,
@@ -159,6 +176,16 @@ def _tiny_llama():
 
 def _weights():
     return P.DictWeights(_tiny_llama().model.state_dict(), dtype=torch.float32)
+
+
+def _gemma3_text_config():
+    return Gemma3TextConfig(
+        num_hidden_layers=2, hidden_size=32, intermediate_size=64,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=8,
+        vocab_size=64, max_position_embeddings=32,
+        sliding_window=4, sliding_window_pattern=2,
+        layer_types=["sliding_attention", "full_attention"],
+    )
 
 
 def test_plan_refuses_an_unsupported_rope_type_before_download():
@@ -334,3 +361,75 @@ def test_stage_refuses_a_failed_config_validation(monkeypatch):
     with pytest.raises(RuntimeError, match="rotary ladder"):
         P.build_stage(_weights(), _llama_config(), 0, 2,
                       device="cpu", dtype=torch.float32)
+
+
+def test_gemma3_multimodal_config_is_unwrapped():
+    """Verdict: an unwrap removed at any read site breaks the equality.
+
+    ``check_rope_type`` then raises "config has no rope_parameters",
+    ``plan_from_model`` "config has none of hidden_size, n_embd", and
+    ``expected_geometry`` ``AttributeError: max_position_embeddings``; those are
+    the reads that must happen on the text tower.
+    """
+    text = _gemma3_text_config()
+    multi = Gemma3Config(text_config=_gemma3_text_config())
+
+    meta = P.meta_model(multi, torch.float32)
+    assert all(p.device.type == "meta" for p in meta.parameters())
+    assert all(b.device.type == "meta" for b in meta.buffers())
+    assert P.base_model(meta).config.num_hidden_layers == 2
+
+    P.check_rope_type(multi)
+    with pytest.raises(ValueError, match="llama3"):
+        P.check_rope_type(SimpleNamespace(
+            rope_parameters={"rope_type": "llama3", "rope_theta": 500000.0}))
+
+    kwargs = dict(dtype_bytes=2, n_stages=1, max_tokens=8, reserve_bytes=0,
+                  hbm_bytes=10**9)
+    got = P.plan_from_model(P.meta_model(multi, torch.float32), multi,
+                            **kwargs)
+    want = P.plan_from_model(P.meta_model(text, torch.float32), text, **kwargs)
+    assert got == want
+
+    model = Gemma3ForCausalLM(text).eval()
+    geometry = dict(model_id="tiny/gemma3", revision=None,
+                    prompt_sha256=["p"], max_tokens=8, adapter="gemma3")
+    assert P.expected_geometry(model, multi, **geometry) == P.expected_geometry(
+        model, text, **geometry)
+    assert P.expected_geometry(model, multi, **geometry)["n_layers"] == 2
+
+
+def test_stage_builds_gemma3_from_text_and_multimodal_configs():
+    """Verdict: without the unwrap, ``build_stage`` fails at the rotary rebuild.
+
+    ``type(old_rotary)(Gemma3Config(...))`` raises ``AttributeError:
+    max_position_embeddings``, and ``Stage.config`` would hold the wrapper
+    rather than the text config the stage was built from.
+    """
+    text = _gemma3_text_config()
+    multi = Gemma3Config(text_config=_gemma3_text_config())
+    model = Gemma3ForCausalLM(text).eval()
+    weights = P.DictWeights(model.state_dict(), dtype=torch.float32)
+
+    stage_text = P.build_stage(weights, text, 0, 2, device="cpu",
+                               dtype=torch.float32)
+    stage_multi = P.build_stage(weights, multi, 0, 2, device="cpu",
+                                dtype=torch.float32)
+
+    assert stage_multi.config is multi.text_config
+    assert set(stage_multi.real_layers) == {0, 1}
+    geometry = dict(model_id="tiny/gemma3", revision=None,
+                    prompt_sha256=["p"], max_tokens=8, adapter="gemma3")
+    assert P.expected_geometry(
+        stage_multi.model, stage_multi.config, **geometry
+    ) == P.expected_geometry(stage_text.model, stage_text.config, **geometry)
+    ladders = [
+        RM._rotary_layer_ladders(RM.find_rotary(stage.model), text.layer_types, 8)
+        for stage in (stage_text, stage_multi)
+    ]
+    assert torch.allclose(torch.as_tensor(ladders[0]),
+                          torch.as_tensor(ladders[1]))
+    embed = stage_text.base.embed_tokens
+    assert embed.embed_scale.device.type == "cpu"
+    assert float(embed.embed_scale) == pytest.approx(embed.scalar_embed_scale)
+
