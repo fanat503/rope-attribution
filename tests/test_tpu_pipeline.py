@@ -90,6 +90,27 @@ mutation breaks:
   'Gemma3Config' object has no attribute 'max_position_embeddings'`` before a
   weight is loaded; storing the wrapper on ``Stage.config`` would also make the
   stage's recorded geometry differ from the config it was built from.
+* ``test_head_arrays_expand_grouped_query_attention``: dropping the
+  grouped-query expansion leaves two key heads instead of four, so the shape
+  assertion and the ``k_np[0] == k_np[1]`` head-order assertion both fail.  The
+  existing extractor equality test is the end-to-end detector; this one pins
+  the ``[k0, k0, k1, k1]`` order in isolation.
+* ``test_prompts_are_tokenized_once_by_the_parent``: tokenising inside a per
+  prompt loop twice, or calling ``prompt_payload`` again, makes the counter see
+  four calls instead of two.  The parent must freeze the ids once so every
+  stage consumes the same token stream.
+* ``test_boundary_round_trip_is_exact``: storing the boundary as float16 or
+  truncating it makes ``array_equal`` fail; float32 is lossless for both a
+  float32 and a bfloat16 source, which is what the transport promises.
+* ``test_boundary_tamper_is_refused``: trusting the path without the sidecar
+  hash lets the appended bytes through, so ``pytest.raises`` fails.  The
+  sidecar is the only thing binding the file's bytes to the run.
+* ``test_boundary_must_match_the_prompt_length``: accepting any ``n_tokens``
+  lets a stale or foreign boundary pass, so no ``RuntimeError`` matches
+  ``n_tokens``.  A boundary from another prompt set must not be consumed.
+* ``test_boundary_timeout_names_the_producer``: omitting the producer rank,
+  prompt, or layer directory from the ``TimeoutError`` message makes the regex
+  fail; the message is the only trace of which worker stalled.
 """
 
 from __future__ import annotations
@@ -97,10 +118,12 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 import torch
 from rope_attribution import pipeline as P
 from rope_attribution import real_model as RM
+from rope_attribution import tpu_extract as TX
 from transformers import (
     Gemma2Config,
     Gemma2ForCausalLM,
@@ -432,4 +455,61 @@ def test_stage_builds_gemma3_from_text_and_multimodal_configs():
     embed = stage_text.base.embed_tokens
     assert embed.embed_scale.device.type == "cpu"
     assert float(embed.embed_scale) == pytest.approx(embed.scalar_embed_scale)
+
+
+def test_head_arrays_expand_grouped_query_attention():
+    q = torch.arange(1 * 3 * 8).reshape(1, 3, 8).float()
+    k = torch.arange(1 * 3 * 4).reshape(1, 3, 4).float()
+    q_np, k_np = RM.head_arrays(q, k, head_dim=2, n_heads=4)
+    assert q_np.shape == (4, 3, 2) and k_np.shape == (4, 3, 2)
+    assert np.array_equal(k_np[0], k_np[1])
+    assert np.array_equal(k_np[2], k_np[3])
+
+
+def test_prompts_are_tokenized_once_by_the_parent():
+    class Counting:
+        calls = 0
+        def __call__(self, text, return_tensors="pt"):
+            Counting.calls += 1
+            return {"input_ids": torch.tensor([[1, 2, 3, 4, 5, 6]])}
+    payload = P.prompt_payload(Counting(), ["a", "b"], max_tokens=4)
+    assert Counting.calls == 2
+    assert [row["token_ids"] for row in payload["prompts"]] == [[1, 2, 3, 4]] * 2
+    assert payload["prompts"][0]["n_tokens"] == 4
+    assert payload["prompt_sha256"] == [TX._sha256_bytes(b"a"), TX._sha256_bytes(b"b")]
+
+
+def test_boundary_round_trip_is_exact(tmp_path):
+    values = np.arange(1 * 5 * 3, dtype=np.float32).reshape(1, 5, 3) / 7.0
+    row = P.write_boundary(tmp_path, after_layer=3, prompt=0,
+                           values=values, source_dtype="bfloat16")
+    got = P.read_boundary(tmp_path, after_layer=3, prompt=0, n_tokens=5,
+                          timeout_s=0.0, producer_rank=0)
+    assert np.array_equal(got, values)
+    assert row["n_tokens"] == 5 and row["shape"] == [1, 5, 3]
+
+
+def test_boundary_tamper_is_refused(tmp_path):
+    P.write_boundary(tmp_path, after_layer=3, prompt=0,
+                     values=np.zeros((1, 5, 3), np.float32), source_dtype="float32")
+    path, _ = P.boundary_paths(tmp_path, 3, 0)
+    with path.open("ab") as handle:
+        handle.write(b"tampered")
+    with pytest.raises(RuntimeError, match="hash does not match"):
+        P.read_boundary(tmp_path, after_layer=3, prompt=0, n_tokens=5,
+                        timeout_s=0.0, producer_rank=0)
+
+
+def test_boundary_must_match_the_prompt_length(tmp_path):
+    P.write_boundary(tmp_path, after_layer=3, prompt=0,
+                     values=np.zeros((1, 4, 3), np.float32), source_dtype="float32")
+    with pytest.raises(RuntimeError, match="n_tokens"):
+        P.read_boundary(tmp_path, after_layer=3, prompt=0, n_tokens=5,
+                        timeout_s=0.0, producer_rank=0)
+
+
+def test_boundary_timeout_names_the_producer(tmp_path):
+    with pytest.raises(TimeoutError, match="rank 2.*prompt 1.*after-layer-003"):
+        P.read_boundary(tmp_path, after_layer=3, prompt=1, n_tokens=5,
+                        timeout_s=0.0, producer_rank=2)
 

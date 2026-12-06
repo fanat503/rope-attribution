@@ -36,6 +36,13 @@ class ``build_stage`` uses, so the plan's ``freqs_by_layer`` is bit-identical to
 the stage's.  ``plan_payload``/``write_plan``/``read_plan`` serialise the plan as
 canonical JSON with a SHA-256 over everything but the digest itself.
 
+``prompt_payload`` tokenises every text exactly once in the parent and records
+the ids behind a digest, so a stage cannot tokenise the same prompt differently.
+``write_boundary``/``read_boundary`` carry the hidden state between stages as
+float32 ``(1, T, H)`` files named by the layer they follow; the sidecar is
+written last and checked before the file is trusted, and a poll that times out
+names the producer rank, prompt and layer directory.
+
 ``build_stage`` materialises exactly one contiguous stage.  It builds the family
 wrapper on ``meta`` so no checkpoint tensor is allocated, keeps the full decoder
 layer list (replacing remote layers with a pass-through) so families that key
@@ -52,6 +59,7 @@ import hashlib
 import json
 import os
 import tempfile
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -63,12 +71,16 @@ import torch
 from torch import nn
 
 from rope_attribution import real_model as RM
+from rope_attribution import tpu_extract as TX
 
 _INFEASIBLE = float("inf")
 
 _EMBEDDING_ATTRS = ("embed_tokens", "embed_in", "wte")
 _FINAL_NORM_ATTRS = ("norm", "final_layer_norm", "ln_f")
 _PLAN_SCHEMA = "rope_attribution/tpu_pipeline_plan/v1"
+_PROMPTS_SCHEMA = "rope_attribution/tpu_pipeline_prompts/v1"
+_BOUNDARY_SCHEMA = "rope_attribution/tpu_pipeline_boundary/v1"
+_BOUNDARY_POLL_S = 0.2
 
 
 @dataclass(frozen=True)
@@ -927,3 +939,221 @@ def read_plan(path: str | Path) -> dict:
             f"{actual!r}"
         )
     return data
+
+
+def prompt_payload(
+    tokenizer: Any, prompts: Sequence[str], max_tokens: int
+) -> dict:
+    """Tokenise every prompt once, in the parent, and freeze the result.
+
+    Each text is passed to ``tokenizer`` exactly once with
+    ``return_tensors="pt"``, truncated to ``max_tokens``, and recorded with its
+    UTF-8 hash, character count, token ids and length.  ``digest`` covers
+    ``max_tokens`` and the rows, so a stage that re-tokenised a prompt could not
+    reproduce the run key and a hand-edited file is refused by
+    :func:`read_prompts`.
+    """
+    rows: list[dict] = []
+    for index, text in enumerate(prompts):
+        ids = tokenizer(text, return_tensors="pt")["input_ids"]
+        token_ids = [int(value) for value in ids[0, : int(max_tokens)].tolist()]
+        rows.append(
+            {
+                "index": index,
+                "sha256": TX._sha256_bytes(text.encode("utf-8")),
+                "n_chars": len(text),
+                "token_ids": token_ids,
+                "n_tokens": len(token_ids),
+            }
+        )
+    body = {"max_tokens": int(max_tokens), "prompts": rows}
+    digest = TX._sha256_bytes(canonical_json(body).encode("utf-8"))
+    return {
+        "schema": _PROMPTS_SCHEMA,
+        "max_tokens": int(max_tokens),
+        "prompt_sha256": [row["sha256"] for row in rows],
+        "prompts": rows,
+        "digest": digest,
+    }
+
+
+def _atomic_json(payload: Mapping[str, Any], path: Path) -> None:
+    """Write ``payload`` as sorted JSON atomically."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(
+        json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n",
+        encoding="utf-8",
+    )
+    os.replace(temporary, path)
+
+
+def write_prompts(path: str | Path, payload: dict) -> None:
+    """Write a prompt payload atomically."""
+    _atomic_json(payload, Path(path))
+
+
+def read_prompts(path: str | Path) -> dict:
+    """Read a prompt payload, refusing a foreign schema or a stale digest.
+
+    The digest is recomputed over the loaded rows, not trusted, so editing a
+    token id by hand cannot change what the stage will run.
+    """
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if data.get("schema") != _PROMPTS_SCHEMA:
+        raise ValueError(
+            f"{path}: schema is {data.get('schema')!r}, expected "
+            f"{_PROMPTS_SCHEMA!r}"
+        )
+    body = {
+        "max_tokens": int(data["max_tokens"]),
+        "prompts": data["prompts"],
+    }
+    actual = TX._sha256_bytes(canonical_json(body).encode("utf-8"))
+    if data.get("digest") != actual:
+        raise ValueError(
+            f"{path}: digest mismatch: stored {data.get('digest')!r}, computed "
+            f"{actual!r}"
+        )
+    return data
+
+
+def boundary_paths(
+    root: str | Path, after_layer: int, prompt: int
+) -> tuple[Path, Path]:
+    """The ``.npz`` and sidecar paths of the boundary after ``after_layer``.
+
+    Filenames follow the spec: they name the layer they follow, never the
+    stage, so a different split can reuse them.  ``root`` is the extraction
+    output directory.
+    """
+    directory = (
+        Path(root)
+        / "pipeline"
+        / "boundaries"
+        / f"after-layer-{int(after_layer):03d}"
+    )
+    stem = f"prompt-{int(prompt):02d}"
+    return directory / f"{stem}.npz", directory / f"{stem}.json"
+
+
+def _boundary_array(values: Any) -> np.ndarray:
+    """``values`` as a float32 ``(1, T, H)`` numpy array."""
+    if torch.is_tensor(values):
+        values = values.detach().to("cpu").float().numpy()
+    array = np.asarray(values, dtype=np.float32)
+    if array.ndim != 3 or array.shape[0] != 1:
+        raise ValueError(
+            f"boundary values must be (1, T, H), got shape {array.shape}"
+        )
+    return array
+
+
+def write_boundary(
+    root: str | Path,
+    *,
+    after_layer: int,
+    prompt: int,
+    values: Any,
+    source_dtype: str,
+) -> dict:
+    """Store one boundary as float32 ``(1, T, H)`` and return its sidecar row.
+
+    ``values`` may be a torch tensor, which is detached and moved to CPU.  The
+    ``.npz`` is written atomically first and the sidecar last, so a consumer
+    that sees the sidecar sees a complete file.  The sidecar's ``path`` is
+    relative to ``root``.
+    """
+    root_path = Path(root)
+    array = _boundary_array(values)
+    path, sidecar_path = boundary_paths(root_path, after_layer, prompt)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    with temporary.open("wb") as handle:
+        np.savez_compressed(
+            handle,
+            schema=np.asarray(_BOUNDARY_SCHEMA),
+            values=array,
+            n_tokens=np.asarray(int(array.shape[1])),
+            hidden_size=np.asarray(int(array.shape[2])),
+            after_layer=np.asarray(int(after_layer)),
+            prompt=np.asarray(int(prompt)),
+            source_dtype=np.asarray(str(source_dtype)),
+        )
+    os.replace(temporary, path)
+    row = {
+        "path": path.relative_to(root_path).as_posix(),
+        "sha256": TX.sha256_file(path),
+        "shape": [int(size) for size in array.shape],
+        "n_tokens": int(array.shape[1]),
+        "after_layer": int(after_layer),
+        "prompt": int(prompt),
+        "source_dtype": str(source_dtype),
+    }
+    _atomic_json(row, sidecar_path)
+    return row
+
+
+def read_boundary(
+    root: str | Path,
+    *,
+    after_layer: int,
+    prompt: int,
+    n_tokens: int,
+    timeout_s: float,
+    producer_rank: int,
+    error_path: str | Path | None = None,
+) -> np.ndarray:
+    """Wait for one boundary and return its float32 ``(1, T, H)`` values.
+
+    A producer that died on a catchable exception leaves an error marker; it is
+    checked first so a downstream stage raises at once instead of polling to
+    the timeout.  Otherwise the sidecar is polled every 0.2 s.  Once it exists,
+    a ``n_tokens`` or hash disagreement is an immediate error: retrying would
+    hide a corrupted or foreign file.
+    """
+    if error_path is not None and Path(error_path).exists():
+        raise RuntimeError(
+            f"{error_path}: producer failed: "
+            f"{Path(error_path).read_text(encoding='utf-8')}"
+        )
+    path, sidecar_path = boundary_paths(root, after_layer, prompt)
+    deadline = time.monotonic() + float(timeout_s)
+    while not sidecar_path.exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError(
+                f"rank {producer_rank} did not write prompt {prompt} in "
+                f"{path.parent.name} within {timeout_s} s; expected "
+                f"{sidecar_path}"
+            )
+        time.sleep(_BOUNDARY_POLL_S)
+    sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+    if int(sidecar.get("n_tokens", -1)) != int(n_tokens):
+        raise RuntimeError(
+            f"{path}: n_tokens {sidecar.get('n_tokens')!r} does not match the "
+            f"prompt's {int(n_tokens)}"
+        )
+    if not path.exists() or TX.sha256_file(path) != sidecar.get("sha256"):
+        raise RuntimeError(f"{path}: hash does not match the sidecar")
+    with np.load(path, allow_pickle=False) as data:
+        return np.asarray(data["values"])
+
+
+def verify_boundary(
+    root: str | Path, after_layer: int, prompt: int, n_tokens: int
+) -> bool:
+    """The non-blocking resume check: whether this boundary can be reused.
+
+    Returns ``False`` - never raises - for a missing file, a sidecar that does
+    not parse, a hash that does not match, or a length that differs.
+    """
+    path, sidecar_path = boundary_paths(root, after_layer, prompt)
+    if not path.exists() or not sidecar_path.exists():
+        return False
+    try:
+        sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        if TX.sha256_file(path) != sidecar.get("sha256"):
+            return False
+        return int(sidecar.get("n_tokens", -1)) == int(n_tokens)
+    except (OSError, ValueError):
+        return False

@@ -96,6 +96,7 @@ __all__ = [
     "attention_modules",
     "collect_head_vectors",
     "gpt2_has_rope",
+    "head_arrays",
     "is_available",
     "load_model",
     "measure_entropy",
@@ -564,6 +565,46 @@ def _qkv_projector(attn: Any) -> Callable[[Any], tuple[Any, Any]] | None:
         return proj_split
 
     return None
+
+
+def head_arrays(
+    q: Any, k: Any, head_dim: int, n_heads: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Split the merged Q/K projections into per-head float32 arrays.
+
+    ``q`` and ``k`` are ``(1, T, H * head_dim)`` as they leave the attention
+    projections.  Grouped-query keys repeat each key head ``n_heads //
+    n_k_heads`` times in checkpoint order, so output head ``i`` carries key head
+    ``i // groups`` - ``[k0, k0, k1, k1]`` for four query heads and two key
+    heads.  Returning float32 (not float64) keeps the stored chunks byte-equal
+    to the live capture, which is the extractor's contract.
+
+    A key width that is not a multiple of ``head_dim``, or a query head count
+    that is not a multiple of the key head count, is refused rather than
+    reshaped into something plausible.
+    """
+    hd = int(head_dim)
+    nh = int(n_heads)
+    t = int(q.shape[1])
+    if int(q.shape[-1]) != nh * hd:
+        raise RuntimeError(
+            f"q width {q.shape[-1]} is not {nh} heads of {hd}"
+        )
+    if int(k.shape[-1]) % hd:
+        raise RuntimeError(
+            f"k width {k.shape[-1]} is not a multiple of head_dim {hd}"
+        )
+    k_heads = int(k.shape[-1] // hd)
+    if nh % k_heads:
+        raise RuntimeError(
+            f"{nh} query heads is not a multiple of {k_heads} key heads"
+        )
+    groups = nh // k_heads
+    if groups != 1:
+        k = k.view(1, t, k_heads, 1, hd).expand(1, t, k_heads, groups, hd)
+    q_np = q.view(1, t, nh, hd).transpose(1, 2)[0].detach().float().cpu().numpy()
+    k_np = k.reshape(1, t, nh, hd).transpose(1, 2)[0].detach().float().cpu().numpy()
+    return q_np, k_np
 
 
 def attention_modules(model: Any) -> list[Any]:

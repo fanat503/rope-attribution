@@ -62,6 +62,7 @@ __all__ = [
     "extracted_loaded",
     "read_manifest",
     "load_chunk",
+    "write_chunk",
     "main",
 ]
 
@@ -198,6 +199,30 @@ def _atomic_npz(path: Path, q: np.ndarray, k: np.ndarray) -> str:
         )
     os.replace(temporary, path)
     return sha256_file(path)
+
+
+def write_chunk(
+    out: str | Path, prompt: int, layer: int, q: np.ndarray, k: np.ndarray
+) -> dict:
+    """Write one ``(prompt, layer)`` chunk atomically and return its row.
+
+    The caller owns the manifest: this writes the file and describes it, so the
+    single-process extractor and a pipeline stage append the same row shape.
+    ``q`` and ``k`` are float32 ``(n_heads, n_tokens, head_dim)``; the row's
+    ``path`` is relative to ``out`` and POSIX-style so it survives a merge.
+    """
+    out = Path(out)
+    path = out / "chunks" / f"prompt-{int(prompt):02d}" / f"layer-{int(layer):03d}.npz"
+    digest = _atomic_npz(path, q, k)
+    return {
+        "prompt": int(prompt),
+        "layer": int(layer),
+        "path": path.relative_to(out).as_posix(),
+        "sha256": digest,
+        "q_shape": list(np.shape(q)),
+        "k_shape": list(np.shape(k)),
+        "n_tokens": int(q.shape[1]),
+    }
 
 
 def _prompt_rows(prompts: Sequence[str]) -> list[dict]:
@@ -350,27 +375,10 @@ def extract_from_loaded(
 
         def writer(layer: int, attn: Any, x: Any, p_index: int = p_index) -> None:
             q, k = RM._qkv_projector(attn)(x)
-            hd = int(expected["head_dim"])
-            nh = int(expected["n_heads"])
-            t = int(x.shape[1])
-            if k.shape[-1] % hd:
-                raise RuntimeError(
-                    f"layer {layer}: k width {k.shape[-1]} is not a multiple of "
-                    f"head_dim {hd}"
-                )
-            k_heads = int(k.shape[-1] // hd)
-            if k_heads != nh:
-                if nh % k_heads:
-                    raise RuntimeError(
-                        f"layer {layer}: {nh} query heads is not a multiple of "
-                        f"{k_heads} key heads"
-                    )
-                groups = nh // k_heads
-                k = k.view(1, t, k_heads, 1, hd).expand(1, t, k_heads, groups, hd)
-            q_np = q.view(1, t, nh, hd).transpose(1, 2)[0].detach().float().cpu().numpy()
-            k_np = k.reshape(1, t, nh, hd).transpose(1, 2)[0].detach().float().cpu().numpy()
-            path = out / "chunks" / f"prompt-{p_index:02d}" / f"layer-{layer:03d}.npz"
-            digest = _atomic_npz(path, q_np, k_np)
+            q_np, k_np = RM.head_arrays(
+                q, k, int(expected["head_dim"]), int(expected["n_heads"])
+            )
+            row = write_chunk(out, p_index, layer, q_np, k_np)
             manifest["chunks"] = [
                 chunk
                 for chunk in manifest.get("chunks", [])
@@ -378,17 +386,7 @@ def extract_from_loaded(
                     int(chunk["prompt"]) == p_index and int(chunk["layer"]) == layer
                 )
             ]
-            manifest["chunks"].append(
-                {
-                    "prompt": p_index,
-                    "layer": layer,
-                    "path": path.relative_to(out).as_posix(),
-                    "sha256": digest,
-                    "q_shape": list(q_np.shape),
-                    "k_shape": list(k_np.shape),
-                    "n_tokens": t,
-                }
-            )
+            manifest["chunks"].append(row)
             manifest["updated_utc"] = _utc_now()
             _atomic_json(manifest, manifest_path)
 
