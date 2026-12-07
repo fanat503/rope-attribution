@@ -58,6 +58,13 @@ local layers, and resumes a prompt only when its boundary and every selected
 chunk are still hash-valid.  Chunks from any rank with the same run key can be
 reused, so a different split does not redo finished work.  A failure leaves a
 rank error marker for the next stage instead of a silent timeout.
+
+``merge_manifests`` folds the rank manifests into the extractor's manifest.
+It keeps only ranks with the plan's run key and expected geometry, records the
+plan digest without filtering on it, refuses conflicting hash claims, drops
+rows whose file is gone or damaged, and computes completion from the surviving
+chunks.  The extra ``sharding`` and ``pipeline`` blocks are ignored by the
+existing readers, so ``read_manifest`` and ``extracted_loaded`` stay unchanged.
 """
 
 from __future__ import annotations
@@ -68,6 +75,7 @@ import os
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1205,6 +1213,117 @@ def read_rank(path: str | Path) -> dict:
     if missing:
         raise ValueError(f"{path}: rank manifest is missing {missing}")
     return data
+
+
+def merge_manifests(
+    out: str | Path,
+    plan: dict,
+    prompts: dict,
+) -> dict:
+    """Fold every live rank manifest into one extraction manifest.
+
+    A rank contributes only when its ``run_key`` matches the plan.  A matching
+    key with a different geometry is tampering and is named rather than mixed
+    in.  ``plan_sha256`` is recorded for provenance but is deliberately not a
+    filter: the stage count and ranges are not part of a run's identity, so a
+    chunk at ``(prompt, layer)`` means the same thing whichever stage wrote it.
+
+    Two rows for one key with different claimed hashes are a hard conflict;
+    last-writer-wins would hide tampering.  A row whose file is missing or whose
+    bytes disagree with its claim is dropped, so the merge is incomplete and a
+    rerun can replace it.  The result follows ``tpu_extract.SCHEMA`` so the
+    existing readers keep working; ``sharding`` and ``pipeline`` are extra
+    blocks those readers ignore.
+    """
+    out = Path(out)
+    pipeline_dir = out / "pipeline"
+
+    claimed: dict[tuple[int, int], dict] = {}
+    kept_ranks: set[int] = set()
+    rank_manifests: list[str] = []
+    for path in sorted(pipeline_dir.glob("rank-*.json")):
+        if ".error" in path.name:
+            continue
+        rank = read_rank(path)
+        if rank.get("run_key") != plan["run_key"]:
+            continue
+        if rank.get("expected") != plan["expected"]:
+            raise RuntimeError(
+                f"{path}: expected geometry does not match the plan's expected"
+            )
+        kept_ranks.add(int(rank["rank"]))
+        rank_manifests.append(path.relative_to(out).as_posix())
+        for row in rank.get("chunks", []):
+            key = (int(row["prompt"]), int(row["layer"]))
+            previous = claimed.get(key)
+            if previous is not None and previous["sha256"] != row["sha256"]:
+                raise RuntimeError(
+                    f"conflicting sha256 for prompt {key[0]}, layer {key[1]}: "
+                    f"{previous['sha256']!r} and {row['sha256']!r}"
+                )
+            claimed[key] = dict(row)
+
+    chunks = [
+        row
+        for key, row in sorted(claimed.items())
+        if (out / row["path"]).is_file()
+        and TX.sha256_file(out / row["path"]) == row["sha256"]
+    ]
+    present = {(int(row["prompt"]), int(row["layer"])) for row in chunks}
+    complete = all(
+        (prompt, layer) in present
+        for prompt in range(int(plan["n_prompts"]))
+        for layer in plan["capture_layers"]
+    )
+    missing_ranks = [
+        rank for rank in range(int(plan["n_stages"])) if rank not in kept_ranks
+    ]
+
+    info = TX.backend_info()
+    now = TX._utc_now()
+    manifest_path = out / "manifest.json"
+    created = now
+    if manifest_path.exists():
+        with suppress(OSError, ValueError, TypeError):
+            created = str(TX.read_manifest(manifest_path).get("created_utc") or now)
+
+    sharding = {
+        "mode": "pipeline",
+        "n_stages": int(plan["n_stages"]),
+        "world_size": int(plan["n_stages"]),
+        "ranges": [[int(lo), int(hi)] for lo, hi in plan["ranges"]],
+        "plan_sha256": plan["plan_sha256"],
+        "stage_bytes": [int(size) for size in plan["stage_bytes"]],
+        "peak_bytes": [int(size) for size in plan["peak_bytes"]],
+        "hbm_bytes": int(plan["hbm_bytes"]),
+        "reserve_bytes": int(plan["reserve_bytes"]),
+        "transport": "file-boundary",
+        "boundary_root": "pipeline/boundaries",
+    }
+    merged = {
+        "schema": TX.SCHEMA,
+        "created_utc": created,
+        "updated_utc": now,
+        "completed_utc": now if complete else None,
+        "complete": complete,
+        "backend": info["backend"],
+        "backend_info": info,
+        "dtype": str(plan["dtype"]),
+        "world_size": int(plan["n_stages"]),
+        "sharding": sharding,
+        "prompts": prompts["prompts"],
+        "chunks": chunks,
+        "expected_layers": list(plan["capture_layers"]),
+        **plan["expected"],
+        "pipeline": {
+            "rank_manifests": rank_manifests,
+            "backend_info": info,
+            "torch_xla": plan["torch_xla"],
+            "missing_ranks": missing_ranks,
+        },
+    }
+    TX._atomic_json(merged, manifest_path)
+    return merged
 
 
 def run_stage(

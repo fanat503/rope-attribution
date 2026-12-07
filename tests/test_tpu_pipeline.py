@@ -145,6 +145,31 @@ mutation breaks:
 * ``test_stage_refuses_a_plan_mismatch``: ignoring ``plan["run_key"]`` accepts
   a stale key and no ``RuntimeError`` is raised; the run key binds the geometry,
   prompt digest and dtype to the plan the worker was handed.
+* ``test_merge_refuses_conflicting_hashes``: last-writer-wins on a hash conflict
+  drops the named refusal, so ``pytest.raises(match="conflicting")`` fails. Two
+  different hashes for one ``(prompt, layer)`` are tampering, not a duplicate.
+* ``test_merge_drops_a_missing_chunk``: keeping a row whose file is gone leaves
+  two chunks and reports ``complete=True``; the hash check is what makes an
+  incomplete merge observable so a rerun can replace the missing chunk.
+* ``test_merge_is_incomplete_without_a_rank``: marking completion from a full
+  capture list instead of the actual chunks makes ``complete=True`` despite the
+  unrun stage; ``missing_ranks`` is the operator's trace of a dead worker.
+* ``test_merge_ignores_a_stale_rank``: merging every rank regardless of
+  ``run_key`` keeps the tampered rank's chunks and reports ``complete=True``; the
+  run key is the only filter that keeps a stale prompt/ladder out of a new run.
+* ``test_pipeline_matches_full_llama`` / ``gemma2`` / ``gemma3`` / ``pythia`` /
+  ``qwen3``: a wrong global layer offset or a wrong layer list breaks the
+  stage, and a skipped QK-norm (gemma3/qwen3), a contiguous fused-QKV split
+  (pythia) or a zeroed position ladder changes the captured q/k by order 1, so
+  the comparison with the full live model fails. Each family exercises a
+  distinct adapter on the same merge-and-compare path. Note the live oracle
+  shares ``RM._qkv_projector``/``split_fused_qkv``, so those two mutations must
+  be applied to the pipeline call site, not to the shared helper.
+* ``test_one_stage_pipeline_equals_the_extractor``: sending ``inputs_embeds`` on
+  rank 0 or zeroing ``position_ids`` changes the captured heads, so the
+  comparison with ``extract_from_loaded`` fails. One stage makes the two graphs
+  directly comparable; merely dropping ``position_ids`` is not a detector,
+  because the default is the same ``arange`` the pipeline passes.
 """
 
 from __future__ import annotations
@@ -159,11 +184,13 @@ from rope_attribution import pipeline as P
 from rope_attribution import real_model as RM
 from rope_attribution import tpu_extract as TX
 from transformers import (
+    AutoModelForCausalLM,
     Gemma2Config,
     Gemma2ForCausalLM,
     Gemma3Config,
     Gemma3ForCausalLM,
     Gemma3TextConfig,
+    GPTNeoXConfig,
     LlamaConfig,
     LlamaForCausalLM,
     Qwen3Config,
@@ -698,4 +725,212 @@ def test_stage_refuses_a_plan_mismatch(tmp_path):
     with pytest.raises(RuntimeError, match="run_key"):
         P.run_stage(stage, stale, prompts, rank=0, out=tmp_path,
                     layers=[0, 1], resume=False, device="cpu", is_xla=False)
+
+
+def _gemma2_config():
+    return Gemma2Config(
+        vocab_size=128, hidden_size=32, intermediate_size=64,
+        num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
+        head_dim=8, max_position_embeddings=32,
+        sliding_window=4, sliding_window_pattern=2,
+    )
+
+
+def _gemma3_config():
+    return _gemma3_text_config()
+
+
+def _pythia_config():
+    # transformers 5.16.1 stores rotary_pct as
+    # rope_parameters["partial_rotary_factor"], so validate_config works.
+    return GPTNeoXConfig(
+        vocab_size=128, hidden_size=32, intermediate_size=64,
+        num_hidden_layers=2, num_attention_heads=4, rotary_pct=0.25,
+        max_position_embeddings=32,
+    )
+
+
+def _qwen3_config():
+    return Qwen3Config(
+        vocab_size=128, hidden_size=32, intermediate_size=64,
+        num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
+        head_dim=8, max_position_embeddings=32,
+    )
+
+
+def _pipeline_chunks(out, config, tokenizer, *, n_stages=2, model=None):
+    """Build a plan, run every stage over the full model's weights, merge."""
+    if model is None:
+        model_type = str(getattr(config, "model_type", ""))
+        if model_type in ("gemma3", "gemma3_text"):
+            model = Gemma3ForCausalLM(config).eval()
+        else:
+            model = AutoModelForCausalLM.from_config(
+                config, attn_implementation="eager"
+            ).eval()
+    max_tokens = tokenizer.n
+    prompts = P.prompt_payload(tokenizer, ["hello"], max_tokens)
+    adapter = (
+        "gemma3"
+        if str(config.model_type) in ("gemma3", "gemma3_text")
+        else "flat"
+    )
+    expected = P.expected_geometry(
+        model, config, model_id=f"tiny/{config.model_type}", revision=None,
+        prompt_sha256=prompts["prompt_sha256"], max_tokens=max_tokens,
+        adapter=adapter,
+    )
+    key = P.run_key(expected, prompts["digest"], "float32")
+    plan = P.plan_from_model(
+        P.meta_model(config, torch.float32), config, dtype_bytes=4,
+        n_stages=n_stages, max_tokens=max_tokens, reserve_bytes=0,
+        hbm_bytes=10**9,
+    )
+    payload = P.plan_payload(
+        plan, model_id=f"tiny/{config.model_type}", revision=None,
+        dtype="float32", max_tokens=max_tokens,
+        capture_layers=list(range(config.num_hidden_layers)), n_prompts=1,
+        prompt_digest=prompts["digest"], n_heads=int(expected["n_heads"]),
+        head_dim=int(expected["head_dim"]), xla_version="absent",
+        expected=expected, run_key=key,
+    )
+    plan = P.write_plan(out / "plan.json", payload)
+    weights = P.DictWeights(model.state_dict(), dtype=torch.float32)
+    for rank, (lo, hi) in enumerate(plan["ranges"]):
+        stage = P.build_stage(
+            weights, config, int(lo), int(hi), device="cpu", dtype=torch.float32,
+        )
+        P.run_stage(
+            stage, plan, prompts, rank=rank, out=out, layers=plan["capture_layers"],
+            resume=False, device="cpu", is_xla=False,
+        )
+    return model, P.merge_manifests(out, plan, prompts)
+
+
+def _assert_matches_live(model, manifest, out, tokenizer):
+    live = RM.collect(RM.Loaded("tiny", model, tokenizer), "hello")
+    for layer in range(model.config.num_hidden_layers):
+        got_q, got_k = TX.load_chunk(manifest, 0, layer, root=out)
+        assert np.allclose(got_q, live.q_hat[layer], atol=1e-5, rtol=1e-4)
+        assert np.allclose(got_k, live.k_hat[layer], atol=1e-5, rtol=1e-4)
+        if not np.array_equal(got_q, live.q_hat[layer]) or not np.array_equal(
+            got_k, live.k_hat[layer]
+        ):
+            print("float32 graph-splitting difference; not byte-identical")
+
+
+def _two_stage_fixture(tmp_path):
+    """The two-stage plan whose rank 1 is deliberately never run."""
+    loaded = _tiny_llama()
+    model = loaded.model
+    stage = P.build_stage(
+        P.DictWeights(model.state_dict(), dtype=torch.float32),
+        model.config, 0, 1, device="cpu", dtype=torch.float32,
+    )
+    prompts = P.prompt_payload(loaded.tokenizer, ["hello"], 5)
+    expected = P.expected_geometry(
+        model, model.config, model_id="tiny/llama", revision=None,
+        prompt_sha256=prompts["prompt_sha256"], max_tokens=5, adapter="flat",
+    )
+    key = P.run_key(expected, prompts["digest"], "float32")
+    plan = P.plan_from_model(
+        P.meta_model(model.config, torch.float32), model.config,
+        dtype_bytes=4, n_stages=2, max_tokens=5, reserve_bytes=0,
+        hbm_bytes=10**9,
+    )
+    payload = P.plan_payload(
+        plan, model_id="tiny/llama", revision=None, dtype="float32",
+        max_tokens=5, capture_layers=[0, 1], n_prompts=1,
+        prompt_digest=prompts["digest"], n_heads=int(expected["n_heads"]),
+        head_dim=int(expected["head_dim"]), xla_version="", expected=expected,
+        run_key=key,
+    )
+    plan = P.write_plan(tmp_path / "plan.json", payload)
+    return stage, plan, prompts
+
+
+def test_merge_refuses_conflicting_hashes(tmp_path):
+    stage, plan, prompts = _one_stage_fixture(tmp_path)
+    P.run_stage(stage, plan, prompts, rank=0, out=tmp_path,
+                layers=[0, 1], resume=False, device="cpu", is_xla=False)
+    rank = json.loads((tmp_path / "pipeline" / "rank-0.json").read_text())
+    rank["chunks"].append({**rank["chunks"][0], "sha256": "0" * 64})
+    (tmp_path / "pipeline" / "rank-0.json").write_text(json.dumps(rank))
+    with pytest.raises(RuntimeError, match="conflicting"):
+        P.merge_manifests(tmp_path, plan, prompts)
+
+
+def test_merge_drops_a_missing_chunk(tmp_path):
+    stage, plan, prompts = _one_stage_fixture(tmp_path)
+    P.run_stage(stage, plan, prompts, rank=0, out=tmp_path,
+                layers=[0, 1], resume=False, device="cpu", is_xla=False)
+    (tmp_path / "chunks" / "prompt-00" / "layer-000.npz").unlink()
+    manifest = P.merge_manifests(tmp_path, plan, prompts)
+    assert manifest["complete"] is False
+    assert len(manifest["chunks"]) == 1
+
+
+def test_merge_is_incomplete_without_a_rank(tmp_path):
+    stage, plan, prompts = _two_stage_fixture(tmp_path)
+    P.run_stage(stage, plan, prompts, rank=0, out=tmp_path,
+                layers=[0, 1], resume=False, device="cpu", is_xla=False)
+    manifest = P.merge_manifests(tmp_path, plan, prompts)
+    assert manifest["complete"] is False
+    assert manifest["pipeline"]["missing_ranks"] == [1]
+
+
+def test_merge_ignores_a_stale_rank(tmp_path):
+    stage, plan, prompts = _one_stage_fixture(tmp_path)
+    P.run_stage(stage, plan, prompts, rank=0, out=tmp_path,
+                layers=[0, 1], resume=False, device="cpu", is_xla=False)
+    path = tmp_path / "pipeline" / "rank-0.json"
+    rank = json.loads(path.read_text())
+    rank["run_key"] = "0" * 64
+    path.write_text(json.dumps(rank))
+    manifest = P.merge_manifests(tmp_path, plan, prompts)
+    assert manifest["complete"] is False
+    assert manifest["chunks"] == []
+    assert manifest["pipeline"]["missing_ranks"] == [0]
+
+
+def test_pipeline_matches_full_llama(tmp_path):
+    model, manifest = _pipeline_chunks(tmp_path, _llama_config(), FixedTokenizer(5))
+    _assert_matches_live(model, manifest, tmp_path, FixedTokenizer(5))
+
+
+def test_pipeline_matches_full_gemma2(tmp_path):
+    model, manifest = _pipeline_chunks(tmp_path, _gemma2_config(), FixedTokenizer(12))
+    _assert_matches_live(model, manifest, tmp_path, FixedTokenizer(12))
+
+
+def test_pipeline_matches_full_gemma3(tmp_path):
+    model, manifest = _pipeline_chunks(tmp_path, _gemma3_config(), FixedTokenizer(12))
+    _assert_matches_live(model, manifest, tmp_path, FixedTokenizer(12))
+
+
+def test_pipeline_matches_full_pythia(tmp_path):
+    model, manifest = _pipeline_chunks(tmp_path, _pythia_config(), FixedTokenizer(5))
+    _assert_matches_live(model, manifest, tmp_path, FixedTokenizer(5))
+
+
+def test_pipeline_matches_full_qwen3(tmp_path):
+    model, manifest = _pipeline_chunks(tmp_path, _qwen3_config(), FixedTokenizer(5))
+    _assert_matches_live(model, manifest, tmp_path, FixedTokenizer(5))
+
+
+def test_one_stage_pipeline_equals_the_extractor(tmp_path):
+    model = _tiny_llama().model
+    _, manifest = _pipeline_chunks(tmp_path / "pipe", model.config,
+                                   FixedTokenizer(5), n_stages=1, model=model)
+    TX.extract_from_loaded(RM.Loaded("tiny", model, FixedTokenizer(5)),
+                           ["hello"], tmp_path / "direct", max_tokens=5)
+    for layer in range(model.config.num_hidden_layers):
+        got_q, got_k = TX.load_chunk(manifest, 0, layer, root=tmp_path / "pipe")
+        ref_q, ref_k = TX.load_chunk(
+            TX.read_manifest(tmp_path / "direct" / "manifest.json"), 0, layer,
+            root=tmp_path / "direct")
+        assert np.allclose(got_q, ref_q, atol=1e-6, rtol=1e-5)
+        assert np.allclose(got_k, ref_k, atol=1e-6, rtol=1e-5)
+        if not np.array_equal(got_q, ref_q):
+            print("float32 graph-splitting difference; not byte-identical")
 
