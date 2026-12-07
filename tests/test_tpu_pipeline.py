@@ -106,8 +106,9 @@ mutation breaks:
   hand-edited file and the token ids behind the run key.
 * ``test_verify_boundary_is_false_for_a_malformed_sidecar``: removing the
   ``isinstance(sidecar, dict)`` guard makes a valid-JSON list raise
-  ``AttributeError`` from ``.get`` instead of returning ``False``.  The resume
-  check promises never to raise on a file it did not write.
+  ``AttributeError`` from ``.get``; reverting the widened ``except`` to
+  ``(OSError, ValueError)`` makes a null ``n_tokens`` raise ``TypeError`` from
+  ``int(None)``.  Neither is allowed to escape the resume check.
 * ``test_boundary_round_trip_is_exact``: storing the boundary as float16 or
   truncating it makes ``array_equal`` fail; float32 is lossless for both a
   float32 and a bfloat16 source, which is what the transport promises.
@@ -541,7 +542,9 @@ def test_boundary_timeout_names_the_producer(tmp_path):
 def test_verify_boundary_is_false_for_a_malformed_sidecar(tmp_path):
     P.write_boundary(tmp_path, after_layer=3, prompt=0,
                      values=np.zeros((1, 5, 3), np.float32), source_dtype="float32")
-    _, sidecar = P.boundary_paths(tmp_path, 3, 0)
+    path, sidecar = P.boundary_paths(tmp_path, 3, 0)
     sidecar.write_text("[]")
+    assert P.verify_boundary(tmp_path, 3, 0, 5) is False
+    sidecar.write_text(json.dumps({"sha256": TX.sha256_file(path), "n_tokens": None}))
     assert P.verify_boundary(tmp_path, 3, 0, 5) is False
 

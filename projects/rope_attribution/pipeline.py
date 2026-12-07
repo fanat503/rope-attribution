@@ -1147,7 +1147,8 @@ def verify_boundary(
     """The non-blocking resume check: whether this boundary can be reused.
 
     Returns ``False`` - never raises - for a missing file, a sidecar that does
-    not parse, a hash that does not match, or a length that differs.
+    not parse, a hash that does not match, or a length that differs or cannot be
+    read as an integer.
     """
     path, sidecar_path = boundary_paths(root, after_layer, prompt)
     if not path.exists() or not sidecar_path.exists():
@@ -1159,5 +1160,5 @@ def verify_boundary(
         if TX.sha256_file(path) != sidecar.get("sha256"):
             return False
         return int(sidecar.get("n_tokens", -1)) == int(n_tokens)
-    except (OSError, ValueError):
+    except (OSError, ValueError, TypeError):
         return False
