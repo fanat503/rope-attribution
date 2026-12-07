@@ -579,9 +579,9 @@ def head_arrays(
     heads.  Returning float32 (not float64) keeps the stored chunks byte-equal
     to the live capture, which is the extractor's contract.
 
-    A key width that is not a multiple of ``head_dim``, or a query head count
-    that is not a multiple of the key head count, is refused rather than
-    reshaped into something plausible.
+    A query width that is not ``n_heads * head_dim``, a key width that is not a
+    multiple of ``head_dim``, or a query head count that is not a multiple of the
+    key head count is refused rather than reshaped into something plausible.
     """
     hd = int(head_dim)
     nh = int(n_heads)
@@ -601,7 +601,7 @@ def head_arrays(
         )
     groups = nh // k_heads
     if groups != 1:
-        k = k.view(1, t, k_heads, 1, hd).expand(1, t, k_heads, groups, hd)
+        k = _expand_kv_to_heads(k, t, nh, hd, k_heads)
     q_np = q.view(1, t, nh, hd).transpose(1, 2)[0].detach().float().cpu().numpy()
     k_np = k.reshape(1, t, nh, hd).transpose(1, 2)[0].detach().float().cpu().numpy()
     return q_np, k_np

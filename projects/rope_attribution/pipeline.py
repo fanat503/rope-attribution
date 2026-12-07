@@ -1000,6 +1000,8 @@ def read_prompts(path: str | Path) -> dict:
     token id by hand cannot change what the stage will run.
     """
     data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: expected a JSON object, got {type(data).__name__}")
     if data.get("schema") != _PROMPTS_SCHEMA:
         raise ValueError(
             f"{path}: schema is {data.get('schema')!r}, expected "
@@ -1152,6 +1154,8 @@ def verify_boundary(
         return False
     try:
         sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
+        if not isinstance(sidecar, dict):
+            return False
         if TX.sha256_file(path) != sidecar.get("sha256"):
             return False
         return int(sidecar.get("n_tokens", -1)) == int(n_tokens)

@@ -92,13 +92,22 @@ mutation breaks:
   stage's recorded geometry differ from the config it was built from.
 * ``test_head_arrays_expand_grouped_query_attention``: dropping the
   grouped-query expansion leaves two key heads instead of four, so the shape
-  assertion and the ``k_np[0] == k_np[1]`` head-order assertion both fail.  The
-  existing extractor equality test is the end-to-end detector; this one pins
-  the ``[k0, k0, k1, k1]`` order in isolation.
+  assertion fails before the head-order assertions are reached.  Expanding with
+  a plain ``repeat`` keeps the shape but produces ``[k0, k1, k0, k1]``, which
+  fails the ``k_np[0] == k_np[1]`` assertion; the existing extractor equality
+  test is the end-to-end detector for both.
 * ``test_prompts_are_tokenized_once_by_the_parent``: tokenising inside a per
   prompt loop twice, or calling ``prompt_payload`` again, makes the counter see
   four calls instead of two.  The parent must freeze the ids once so every
   stage consumes the same token stream.
+* ``test_read_prompts_refuses_a_hand_edited_token_id``: removing the digest
+  recompute in ``read_prompts`` lets an edited token id through, so no
+  ``ValueError`` matches ``digest``.  The digest is the only barrier between a
+  hand-edited file and the token ids behind the run key.
+* ``test_verify_boundary_is_false_for_a_malformed_sidecar``: removing the
+  ``isinstance(sidecar, dict)`` guard makes a valid-JSON list raise
+  ``AttributeError`` from ``.get`` instead of returning ``False``.  The resume
+  check promises never to raise on a file it did not write.
 * ``test_boundary_round_trip_is_exact``: storing the boundary as float16 or
   truncating it makes ``array_equal`` fail; float32 is lossless for both a
   float32 and a bfloat16 source, which is what the transport promises.
@@ -479,6 +488,21 @@ def test_prompts_are_tokenized_once_by_the_parent():
     assert payload["prompt_sha256"] == [TX._sha256_bytes(b"a"), TX._sha256_bytes(b"b")]
 
 
+def test_read_prompts_refuses_a_hand_edited_token_id(tmp_path):
+    class Fixed:
+        def __call__(self, text, return_tensors="pt"):
+            return {"input_ids": torch.tensor([[1, 2, 3, 4, 5, 6]])}
+
+    path = tmp_path / "prompts.json"
+    payload = P.prompt_payload(Fixed(), ["a"], 4)
+    P.write_prompts(path, payload)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["prompts"][0]["token_ids"][0] += 1
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(ValueError, match="digest"):
+        P.read_prompts(path)
+
+
 def test_boundary_round_trip_is_exact(tmp_path):
     values = np.arange(1 * 5 * 3, dtype=np.float32).reshape(1, 5, 3) / 7.0
     row = P.write_boundary(tmp_path, after_layer=3, prompt=0,
@@ -512,4 +536,12 @@ def test_boundary_timeout_names_the_producer(tmp_path):
     with pytest.raises(TimeoutError, match="rank 2.*prompt 1.*after-layer-003"):
         P.read_boundary(tmp_path, after_layer=3, prompt=1, n_tokens=5,
                         timeout_s=0.0, producer_rank=2)
+
+
+def test_verify_boundary_is_false_for_a_malformed_sidecar(tmp_path):
+    P.write_boundary(tmp_path, after_layer=3, prompt=0,
+                     values=np.zeros((1, 5, 3), np.float32), source_dtype="float32")
+    _, sidecar = P.boundary_paths(tmp_path, 3, 0)
+    sidecar.write_text("[]")
+    assert P.verify_boundary(tmp_path, 3, 0, 5) is False
 
