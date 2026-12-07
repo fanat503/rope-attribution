@@ -51,6 +51,13 @@ ladder from the config, and loads only the stage's own tensors.
 ``DictWeights`` and ``SafetensorsWeights`` are the two sources;
 ``resolve_weight`` maps a wrapper name through the multimodal prefixes and never
 skips a missing one.
+
+``run_stage`` executes one assigned slice.  It checks the plan's range,
+geometry, run key and digest before any forward, captures only the requested
+local layers, and resumes a prompt only when its boundary and every selected
+chunk are still hash-valid.  Chunks from any rank with the same run key can be
+reused, so a different split does not redo finished work.  A failure leaves a
+rank error marker for the next stage instead of a silent timeout.
 """
 
 from __future__ import annotations
@@ -80,6 +87,8 @@ _FINAL_NORM_ATTRS = ("norm", "final_layer_norm", "ln_f")
 _PLAN_SCHEMA = "rope_attribution/tpu_pipeline_plan/v1"
 _PROMPTS_SCHEMA = "rope_attribution/tpu_pipeline_prompts/v1"
 _BOUNDARY_SCHEMA = "rope_attribution/tpu_pipeline_boundary/v1"
+_RANK_SCHEMA = "rope_attribution/tpu_extract_rank/v1"
+_RANK_ERROR_SCHEMA = "rope_attribution/tpu_extract_error/v1"
 _BOUNDARY_POLL_S = 0.2
 
 
@@ -1162,3 +1171,285 @@ def verify_boundary(
         return int(sidecar.get("n_tokens", -1)) == int(n_tokens)
     except (OSError, ValueError, TypeError):
         return False
+
+
+def read_rank(path: str | Path) -> dict:
+    """Read one rank manifest, refusing a foreign schema or a missing key.
+
+    This is deliberately minimal: a merge only needs the identity fields and
+    the two row lists, and a truncated manifest must be named rather than
+    producing a ``KeyError`` deep in the merge.
+    """
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(
+            f"{path}: expected a JSON object, got {type(data).__name__}"
+        )
+    if data.get("schema") != _RANK_SCHEMA:
+        raise ValueError(
+            f"{path}: schema is {data.get('schema')!r}, expected {_RANK_SCHEMA!r}"
+        )
+    required = (
+        "schema",
+        "rank",
+        "range",
+        "run_key",
+        "plan_sha256",
+        "expected",
+        "dtype",
+        "backend",
+        "chunks",
+        "boundaries",
+    )
+    missing = [key for key in required if key not in data]
+    if missing:
+        raise ValueError(f"{path}: rank manifest is missing {missing}")
+    return data
+
+
+def run_stage(
+    stage: Stage,
+    plan: dict,
+    prompts: dict,
+    *,
+    rank: int,
+    out: str | Path,
+    layers: Sequence[int],
+    resume: bool = True,
+    device: Any = "cpu",
+    is_xla: bool = False,
+    timeout_s: float = 0.0,
+) -> dict:
+    """Run one stage's assigned layers for every prompt and write its manifest.
+
+    The plan is checked before any work: the assigned range, the geometry the
+    stage will record, the run key over geometry/digest/dtype and finally the
+    plan's own digest.  Rank 0 feeds ``input_ids`` through its embedding; later
+    ranks wait for the previous stage's boundary and feed ``inputs_embeds``.
+    Each prompt is skipped on resume only when its output boundary and every
+    selected local chunk hash-match, and a partial recompute keeps the chunks
+    that still match.  Every failure leaves a named error marker, so a consumer
+    waiting on this rank fails immediately instead of polling to a timeout.
+    """
+    rank = int(rank)
+    out = Path(out)
+    pipeline_dir = out / "pipeline"
+    rank_path = pipeline_dir / f"rank-{rank}.json"
+    error_path = pipeline_dir / f"rank-{rank}.error.json"
+    stage_range = [int(stage.lo), int(stage.hi)]
+
+    try:
+        ranges = plan["ranges"]
+        if not 0 <= rank < len(ranges):
+            raise RuntimeError(f"rank {rank} has no assigned range in the plan")
+        assigned = ranges[rank]
+        lo, hi = int(assigned[0]), int(assigned[1])
+        if (lo, hi) != (stage.lo, stage.hi):
+            raise RuntimeError(
+                f"rank {rank} was assigned range {(lo, hi)} but the stage owns "
+                f"{tuple(stage_range)}"
+            )
+
+        expected = TX._expected_manifest(
+            RM.Loaded(
+                plan["model_id"], stage.model, None, revision=plan["revision"]
+            ),
+            [],
+            plan["max_tokens"],
+            prompt_sha256=prompts["prompt_sha256"],
+        )
+        if expected != plan["expected"]:
+            raise RuntimeError(
+                f"rank {rank}: expected geometry does not match the plan's"
+            )
+        actual_key = run_key(expected, prompts["digest"], str(plan["dtype"]))
+        if actual_key != plan["run_key"]:
+            raise RuntimeError(
+                f"rank {rank}: run_key {actual_key} does not match the plan's "
+                f"{plan['run_key']!r}"
+            )
+        body = {key: value for key, value in plan.items() if key != "plan_sha256"}
+        if plan_sha256(body) != plan.get("plan_sha256"):
+            raise RuntimeError(f"rank {rank}: plan_sha256 does not match the body")
+
+        dtype = str(plan["dtype"])
+        backend = "xla" if is_xla else "cpu"
+        requested = sorted({int(layer) for layer in layers})
+        n_layers = int(
+            getattr(stage.config, "num_hidden_layers", expected["n_layers"])
+        )
+        outside = [layer for layer in requested if not 0 <= layer < n_layers]
+        if outside:
+            raise ValueError(
+                f"layers {outside} are outside the {n_layers}-layer model"
+            )
+        selected = sorted(set(requested) & set(range(lo, hi)))
+
+        reusable: dict[tuple[int, int], dict] = {}
+        if resume:
+            for path in sorted(pipeline_dir.glob("rank-*.json")):
+                if ".error" in path.name:
+                    continue
+                previous = read_rank(path)
+                if previous.get("run_key") != plan["run_key"]:
+                    continue
+                for chunk in previous.get("chunks", []):
+                    key = (int(chunk["prompt"]), int(chunk["layer"]))
+                    file = out / chunk["path"]
+                    if file.exists() and TX.sha256_file(file) == chunk.get("sha256"):
+                        reusable[key] = dict(chunk)
+
+        chunks: list[dict] = []
+        boundaries: list[dict] = []
+
+        def put_chunk(row: dict) -> None:
+            key = (int(row["prompt"]), int(row["layer"]))
+            chunks[:] = [
+                chunk
+                for chunk in chunks
+                if (int(chunk["prompt"]), int(chunk["layer"])) != key
+            ]
+            chunks.append(row)
+
+        def put_boundary(row: dict) -> None:
+            prompt = int(row["prompt"])
+            boundaries[:] = [
+                boundary for boundary in boundaries if int(boundary["prompt"]) != prompt
+            ]
+            boundaries.append(row)
+
+        def write_manifest() -> dict:
+            current = {
+                "schema": _RANK_SCHEMA,
+                "rank": rank,
+                "range": [lo, hi],
+                "run_key": plan["run_key"],
+                "plan_sha256": plan["plan_sha256"],
+                "expected": expected,
+                "dtype": dtype,
+                "backend": backend,
+                "chunks": sorted(
+                    chunks, key=lambda row: (row["prompt"], row["layer"])
+                ),
+                "boundaries": sorted(boundaries, key=lambda row: row["prompt"]),
+            }
+            _atomic_json(current, rank_path)
+            return current
+
+        current: dict = {}
+        for prompt_index, prompt_row in enumerate(prompts["prompts"]):
+            n_tokens = int(prompt_row["n_tokens"])
+            boundary_ok = verify_boundary(out, hi - 1, prompt_index, n_tokens)
+            chunks_ok = all(
+                (prompt_index, layer) in reusable for layer in selected
+            )
+            if resume and boundary_ok and chunks_ok:
+                for layer in selected:
+                    put_chunk(dict(reusable[(prompt_index, layer)]))
+                _, sidecar = boundary_paths(out, hi - 1, prompt_index)
+                put_boundary(json.loads(sidecar.read_text(encoding="utf-8")))
+                current = write_manifest()
+                continue
+
+            captured: dict[int, tuple[Any, Any]] = {}
+            handles = []
+            try:
+                for layer in selected:
+                    module = RM.attention_modules(stage.real_layers[layer])[0]
+                    projector = RM._qkv_projector(module)
+
+                    def hook(
+                        module: Any,
+                        args: Sequence[Any],
+                        kwargs: Mapping[str, Any],
+                        layer: int = layer,
+                        projector: Any = projector,
+                        store: dict[int, tuple[Any, Any]] = captured,
+                    ) -> None:
+                        x = args[0] if args else kwargs["hidden_states"]
+                        store[layer] = projector(x)
+
+                    handles.append(
+                        module.register_forward_pre_hook(hook, with_kwargs=True)
+                    )
+
+                with torch.no_grad():
+                    forward_kwargs: dict[str, Any] = {
+                        "position_ids": torch.arange(
+                            n_tokens, device=device
+                        ).unsqueeze(0),
+                        "use_cache": False,
+                        "return_dict": True,
+                    }
+                    if rank == 0:
+                        forward_kwargs["input_ids"] = torch.tensor(
+                            [prompt_row["token_ids"]],
+                            dtype=torch.long,
+                            device=device,
+                        )
+                    else:
+                        previous_stream = read_boundary(
+                            out,
+                            after_layer=lo - 1,
+                            prompt=prompt_index,
+                            n_tokens=n_tokens,
+                            timeout_s=timeout_s,
+                            producer_rank=rank - 1,
+                            error_path=(
+                                out / "pipeline" / f"rank-{rank - 1}.error.json"
+                            ),
+                        )
+                        forward_kwargs["inputs_embeds"] = torch.from_numpy(
+                            previous_stream
+                        ).to(device)
+                    output = stage.base(**forward_kwargs)
+                if is_xla:  # pragma: no cover - requires torch_xla
+                    import torch_xla.core.xla_model as xm
+
+                    xm.mark_step()
+            finally:
+                for handle in handles:
+                    handle.remove()
+
+            for layer in selected:
+                if resume and (prompt_index, layer) in reusable:
+                    put_chunk(dict(reusable[(prompt_index, layer)]))
+                    continue
+                q, k = captured[layer]
+                q_np, k_np = RM.head_arrays(
+                    q, k, int(expected["head_dim"]), int(expected["n_heads"])
+                )
+                put_chunk(TX.write_chunk(out, prompt_index, layer, q_np, k_np))
+
+            hidden = (
+                output.last_hidden_state
+                if not isinstance(output, tuple)
+                else output[0]
+            )
+            put_boundary(
+                write_boundary(
+                    out,
+                    after_layer=hi - 1,
+                    prompt=prompt_index,
+                    values=hidden,
+                    source_dtype=dtype,
+                )
+            )
+            current = write_manifest()
+
+        if not prompts["prompts"]:
+            current = write_manifest()
+        return current
+    except Exception as exc:
+        _atomic_json(
+            {
+                "schema": _RANK_ERROR_SCHEMA,
+                "rank": rank,
+                "stage": stage_range,
+                "exception": type(exc).__name__,
+                "message": str(exc),
+                "timestamp": TX._utc_now(),
+            },
+            error_path,
+        )
+        raise

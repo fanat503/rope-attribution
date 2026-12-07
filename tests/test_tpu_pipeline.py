@@ -121,6 +121,30 @@ mutation breaks:
 * ``test_boundary_timeout_names_the_producer``: omitting the producer rank,
   prompt, or layer directory from the ``TimeoutError`` message makes the regex
   fail; the message is the only trace of which worker stalled.
+* ``test_expected_manifest_counts_global_layers``: using ``len(attns)`` instead
+  of ``config.num_hidden_layers`` makes a one-layer stage advertise one layer,
+  so the manifest's ``n_layers`` and ladder row count no longer describe the
+  whole model the run key is computed against.
+* ``test_expected_manifest_reads_the_live_flat_ladder``: rebuilding the ladder
+  from ``inv_freq(rope_dim, theta)`` (monkeypatched to zeros) instead of reading
+  the live ``inv_freq`` buffer makes the first row zeros; the stored manifest
+  must divide by the ladder the checkpoint actually rotated with.
+* ``test_expected_manifest_refuses_a_ladder_mismatch``: accepting
+  ``config_matches_checkpoint is False`` removes the refusal that keeps a
+  checkpoint whose declared ladder disagrees with its buffer out of a run.
+* ``test_resume_skips_a_finished_prompt``: dropping the boundary/chunk reuse
+  check calls the poisoned forward on a prompt whose outputs are already on
+  disk; a resumed stage must not redo finished work.
+* ``test_resume_does_not_rewrite_done_chunks``: always calling ``write_chunk``
+  (dropping both the prompt-level skip and the per-chunk reuse check) records a
+  call for a finished chunk; rewriting a valid chunk changes its bytes and
+  invalidates any manifest already merged from it.
+* ``test_resume_rewrites_only_the_missing_chunk``: rewriting every chunk on a
+  partial recompute records two calls instead of one; a hash-valid chunk must
+  survive a recompute triggered by its neighbour.
+* ``test_stage_refuses_a_plan_mismatch``: ignoring ``plan["run_key"]`` accepts
+  a stale key and no ``RuntimeError`` is raised; the run key binds the geometry,
+  prompt digest and dtype to the plan the worker was handed.
 """
 
 from __future__ import annotations
@@ -547,4 +571,131 @@ def test_verify_boundary_is_false_for_a_malformed_sidecar(tmp_path):
     assert P.verify_boundary(tmp_path, 3, 0, 5) is False
     sidecar.write_text(json.dumps({"sha256": TX.sha256_file(path), "n_tokens": None}))
     assert P.verify_boundary(tmp_path, 3, 0, 5) is False
+
+
+def _one_stage_fixture(tmp_path):
+    """The written one-stage plan a resumed stage must reproduce exactly."""
+    loaded = _tiny_llama()
+    model = loaded.model
+    stage = P.build_stage(
+        P.DictWeights(model.state_dict(), dtype=torch.float32),
+        model.config, 0, 2, device="cpu", dtype=torch.float32,
+    )
+    prompts = P.prompt_payload(loaded.tokenizer, ["hello"], 5)
+    expected = P.expected_geometry(
+        model, model.config, model_id="tiny/llama", revision=None,
+        prompt_sha256=prompts["prompt_sha256"], max_tokens=5, adapter="flat",
+    )
+    key = P.run_key(expected, prompts["digest"], "float32")
+    plan = P.plan_from_model(
+        P.meta_model(model.config, torch.float32), model.config,
+        dtype_bytes=4, n_stages=1, max_tokens=5, reserve_bytes=0,
+        hbm_bytes=10**9,
+    )
+    payload = P.plan_payload(
+        plan, model_id="tiny/llama", revision=None, dtype="float32",
+        max_tokens=5, capture_layers=[0, 1], n_prompts=1,
+        prompt_digest=prompts["digest"], n_heads=int(expected["n_heads"]),
+        head_dim=int(expected["head_dim"]), xla_version="", expected=expected,
+        run_key=key,
+    )
+    plan = P.write_plan(tmp_path / "plan.json", payload)
+    return stage, plan, prompts
+
+
+def test_expected_manifest_counts_global_layers():
+    model = _tiny_llama().model
+    stage = P.build_stage(
+        P.DictWeights(model.state_dict(), dtype=torch.float32),
+        model.config, 1, 2, device="cpu", dtype=torch.float32,
+    )
+    manifest = TX._expected_manifest(
+        RM.Loaded("tiny", stage.model, None), ["hello"], 5
+    )
+    assert manifest["n_layers"] == 2
+    assert len(manifest["freqs_by_layer"]) == 2
+
+
+def test_expected_manifest_reads_the_live_flat_ladder(monkeypatch):
+    class Shim:
+        inv_freq = torch.tensor([0.5, 0.25, 0.125, 0.0625])
+
+    monkeypatch.setattr(RM, "find_rotary", lambda model: Shim())
+    monkeypatch.setattr(
+        RM, "validate_config",
+        lambda model: {
+            "config_matches_checkpoint": True,
+            "checkpoint_inv_freq_found": True,
+            "rope_theta_declared": 10000.0,
+            "rope_dim": 8,
+        },
+    )
+    monkeypatch.setattr(TX, "inv_freq", lambda dim, theta: np.zeros(dim // 2))
+    manifest = TX._expected_manifest(_tiny_llama(), ["hello"], 5)
+    assert manifest["freqs_by_layer"][0] == [0.5, 0.25, 0.125, 0.0625]
+
+
+def test_expected_manifest_refuses_a_ladder_mismatch(monkeypatch):
+    monkeypatch.setattr(
+        RM, "validate_config",
+        lambda model: {
+            "config_matches_checkpoint": False,
+            "checkpoint_inv_freq_found": True,
+        },
+    )
+    with pytest.raises(RuntimeError, match="rotary ladder"):
+        TX._expected_manifest(_tiny_llama(), ["hello"], 5)
+
+
+def test_resume_skips_a_finished_prompt(tmp_path, monkeypatch):
+    stage, plan, prompts = _one_stage_fixture(tmp_path)
+    P.run_stage(stage, plan, prompts, rank=0, out=tmp_path,
+                layers=[0, 1], resume=False, device="cpu", is_xla=False)
+
+    def boom(*args, **kwargs):
+        raise AssertionError("forward called on a finished prompt")
+
+    monkeypatch.setattr(stage.base, "forward", boom)
+    P.run_stage(stage, plan, prompts, rank=0, out=tmp_path,
+                layers=[0, 1], resume=True, device="cpu", is_xla=False)
+
+
+def test_resume_does_not_rewrite_done_chunks(tmp_path, monkeypatch):
+    stage, plan, prompts = _one_stage_fixture(tmp_path)
+    calls = []
+    real = TX.write_chunk
+    monkeypatch.setattr(
+        TX, "write_chunk",
+        lambda *a, **k: (calls.append(a), real(*a, **k))[1],
+    )
+    P.run_stage(stage, plan, prompts, rank=0, out=tmp_path,
+                layers=[0, 1], resume=False, device="cpu", is_xla=False)
+    calls.clear()
+    P.run_stage(stage, plan, prompts, rank=0, out=tmp_path,
+                layers=[0, 1], resume=True, device="cpu", is_xla=False)
+    assert calls == []
+
+
+def test_resume_rewrites_only_the_missing_chunk(tmp_path, monkeypatch):
+    stage, plan, prompts = _one_stage_fixture(tmp_path)
+    P.run_stage(stage, plan, prompts, rank=0, out=tmp_path,
+                layers=[0, 1], resume=False, device="cpu", is_xla=False)
+    (tmp_path / "chunks" / "prompt-00" / "layer-000.npz").unlink()
+    calls = []
+    real = TX.write_chunk
+    monkeypatch.setattr(
+        TX, "write_chunk",
+        lambda *a, **k: (calls.append(a), real(*a, **k))[1],
+    )
+    P.run_stage(stage, plan, prompts, rank=0, out=tmp_path,
+                layers=[0, 1], resume=True, device="cpu", is_xla=False)
+    assert [call[2] for call in calls] == [0]
+
+
+def test_stage_refuses_a_plan_mismatch(tmp_path):
+    stage, plan, prompts = _one_stage_fixture(tmp_path)
+    stale = {**plan, "run_key": "0" * 64}
+    with pytest.raises(RuntimeError, match="run_key"):
+        P.run_stage(stage, stale, prompts, rank=0, out=tmp_path,
+                    layers=[0, 1], resume=False, device="cpu", is_xla=False)
 

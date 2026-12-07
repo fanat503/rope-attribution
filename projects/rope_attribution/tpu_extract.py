@@ -49,7 +49,10 @@ from typing import Any
 import numpy as np
 
 from rope_attribution import real_model as RM
-from rope_attribution.rope import inv_freq
+
+# Kept as a module attribute because the ladder test monkeypatches it: a
+# regression that rebuilds the ladder from (dim, theta) must be detectable.
+from rope_attribution.rope import inv_freq  # noqa: F401
 
 __all__ = [
     "SCHEMA",
@@ -247,10 +250,30 @@ def _resolve_layers(layers: Sequence[int] | None, n_layers: int) -> list[int]:
     return chosen
 
 
-def _expected_manifest(loaded: RM.Loaded, prompts: Sequence[str], max_tokens: int) -> dict:
-    cfgv = RM.validate_config(loaded.model)
-    if not cfgv["checkpoint_inv_freq_found"]:
+def _expected_manifest(
+    loaded: RM.Loaded,
+    prompts: Sequence[str],
+    max_tokens: int,
+    *,
+    prompt_sha256: Sequence[str] | None = None,
+) -> dict:
+    """Geometry and provenance a run binds itself to, read from ``loaded``.
+
+    A stage only holds its own attention modules, so the advertised layer count
+    comes from the config, not from ``attns``.  Both gates run before any
+    geometry is read: a missing rotary or a ladder whose declared geometry
+    disagrees with the live buffer must refuse the run before capture.
+    ``prompt_sha256`` lets the pipeline pass the parent's prompt hashes when it
+    no longer has the prompt text.
+    """
+    rot = RM.find_rotary(loaded.model)
+    if rot is None:
         raise RuntimeError(f"{loaded.model_id}: no rotary module")
+    cfgv = RM.validate_config(loaded.model)
+    if cfgv.get("config_matches_checkpoint") is not True:
+        raise RuntimeError(
+            f"{loaded.model_id}: rotary ladder does not match the checkpoint"
+        )
     attns = RM.attention_modules(loaded.model)
     if not attns:
         raise RuntimeError(f"{loaded.model_id}: no attention modules")
@@ -260,19 +283,25 @@ def _expected_manifest(loaded: RM.Loaded, prompts: Sequence[str], max_tokens: in
     k_proj = getattr(attns[0], "k_proj", None)
     if k_proj is not None and getattr(k_proj, "weight", None) is not None:
         n_kv = int(k_proj.weight.shape[0] // hd)
+    n_layers = int(getattr(loaded.model.config, "num_hidden_layers", len(attns)))
     freqs = RM.layer_frequencies(loaded.model, hd)
     if freqs is None:
-        theta = cfgv["rope_theta_declared"]
-        if theta is None:
-            raise RuntimeError(f"{loaded.model_id}: no flat theta for a flat model")
-        freqs = np.tile(inv_freq(int(cfgv["rope_dim"]), float(theta)), (len(attns), 1))
+        if not hasattr(rot, "inv_freq"):
+            raise RuntimeError(f"{loaded.model_id}: rotary module has no ladder")
+        ladder = RM._as_numpy(rot.inv_freq)
+        freqs = np.tile(ladder, (n_layers, 1))
+    hashes = (
+        list(prompt_sha256)
+        if prompt_sha256 is not None
+        else [row["sha256"] for row in _prompt_rows(prompts)]
+    )
     model_type = str(getattr(loaded.model.config, "model_type", ""))
     return {
         "model_id": loaded.model_id,
         "revision": loaded.revision,
         "adapter": "gemma3" if model_type in ("gemma3", "gemma3_text") else "flat",
         "model_type": model_type,
-        "n_layers": len(attns),
+        "n_layers": n_layers,
         "n_heads": nh,
         "n_kv_heads": n_kv,
         "head_dim": hd,
@@ -284,7 +313,7 @@ def _expected_manifest(loaded: RM.Loaded, prompts: Sequence[str], max_tokens: in
         "rope_parameters": dict(getattr(loaded.model.config, "rope_parameters", {}) or {}),
         "layer_types": list(getattr(loaded.model.config, "layer_types", None) or []) or None,
         "freqs_by_layer": [[float(v) for v in row] for row in freqs],
-        "prompt_sha256": [row["sha256"] for row in _prompt_rows(prompts)],
+        "prompt_sha256": hashes,
         "max_tokens": int(max_tokens),
     }
 
