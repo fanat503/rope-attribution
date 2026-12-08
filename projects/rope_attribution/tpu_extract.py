@@ -36,6 +36,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.metadata
+import importlib.util
 import json
 import os
 import platform
@@ -130,6 +132,28 @@ def backend_info() -> dict:
     return info
 
 
+def _transformers_major() -> int:
+    """The installed transformers major version, without loading a model."""
+    import transformers
+
+    return int(str(transformers.__version__).split(".")[0])
+
+
+def xla_present() -> bool:
+    """Whether ``torch_xla`` is installed, without importing it."""
+    return importlib.util.find_spec("torch_xla") is not None
+
+
+def xla_version() -> str:
+    """The installed torch_xla version, or ``""`` when it is absent."""
+    if not xla_present():
+        return ""
+    try:
+        return importlib.metadata.version("torch_xla")
+    except importlib.metadata.PackageNotFoundError:
+        return ""
+
+
 def sharding_spec(param: Any, mode: str) -> tuple[Any, ...]:
     """The ``mark_sharding`` spec for one parameter, without touching XLA.
 
@@ -146,6 +170,11 @@ def sharding_spec(param: Any, mode: str) -> tuple[Any, ...]:
         if dims == 0:
             return ()
         return ("x",) + tuple(None for _ in range(dims - 1))
+    if mode == "pipeline":
+        raise ValueError(
+            "pipeline sharding is per layer, not per parameter; use "
+            "extract(shard='pipeline')"
+        )
     if mode == "tp":
         raise NotImplementedError(
             "tensor parallelism needs a per-projection spec (column for q/k/v, "
@@ -162,6 +191,11 @@ def apply_sharding(model: Any, mode: str = "none") -> dict:
     """
     if mode == "none":
         return {"mode": "none", "marked": 0, "mesh": None}
+    if mode == "pipeline":
+        raise ValueError(
+            "pipeline sharding is per layer, not per parameter; use "
+            "extract(shard='pipeline')"
+        )
     try:
         import torch_xla.core.xla_model as xm
         from torch_xla.distributed.spmd import get_1d_mesh
@@ -455,6 +489,281 @@ def extract_from_loaded(
     return manifest
 
 
+def extract_pipeline(
+    model_id: str,
+    out: str | Path,
+    *,
+    revision: str | None = None,
+    prompts: Sequence[str] = RM.DEFAULT_PROMPTS,
+    max_tokens: int = 512,
+    layers: Sequence[int] | None = None,
+    dtype: str = "float32",
+    device: str = "auto",
+    adapter: str = "auto",
+    resume: bool = True,
+    n_stages: int | None = None,
+    hbm_gb: float = 16.0,
+    reserve_gb: float = 2.0,
+    timeout_s: float = 3600.0,
+) -> dict:
+    """Plan, download, run the layer stages, and merge their manifests.
+
+    Every refusal happens before the weight download: a local checkpoint (its
+    loader is single-process), CUDA (there is no GPU stage launcher),
+    transformers < 5 (the stage builder needs the 5.x decoder contract), an
+    adapter that disagrees with the config, a rotary type that is not a pure
+    rotation, an unsupported architecture, and a stage whose planned peak
+    exceeds the per-chip limit.  The tokenizer and config are small Hub
+    fetches; the weights are fetched only after ``plan.json`` exists.
+
+    A failing stage is not retried with fewer stages: the ranks that finished
+    are merged into an incomplete manifest, so the CLI exits 2 and the run is
+    still resumable.
+    """
+    import torch
+
+    from rope_attribution import pipeline as P
+
+    out = Path(out)
+    if str(model_id).startswith("local:"):
+        raise ValueError(
+            f"{model_id}: local checkpoints are single-process; use "
+            "own_model.load_own_checkpoint and extract_from_loaded"
+        )
+    if device == "cuda":
+        raise ValueError(
+            "device='cuda' is not supported by the pipeline launcher; use "
+            "'cpu' or 'xla'"
+        )
+    if _transformers_major() < 5:
+        raise RuntimeError(
+            "pipeline sharding needs transformers >= 5; the single-process "
+            "extractor keeps its wider floor"
+        )
+
+    if device == "auto":
+        on_tpu = os.environ.get("PJRT_DEVICE") == "TPU" or bool(
+            os.environ.get("TPU_NAME")
+        )
+        device = "xla" if (xla_present() and on_tpu) else "cpu"
+    if device not in ("cpu", "xla"):
+        raise ValueError(f"device {device!r} is not one of auto, cpu, xla")
+    if device == "xla" and not xla_present():
+        raise RuntimeError("device='xla' needs torch_xla")
+
+    torch_dtype = getattr(torch, str(dtype), None)
+    if not isinstance(torch_dtype, torch.dtype):
+        raise ValueError(
+            f"dtype {dtype!r} is not a torch dtype; use 'float32', 'bfloat16' "
+            "or 'float16'"
+        )
+
+    from transformers import AutoConfig, AutoTokenizer
+
+    pin = {"revision": revision} if revision is not None else {}
+    config = AutoConfig.from_pretrained(model_id, **pin)
+    text_config = P._text_config(config)
+    model_type = str(getattr(text_config, "model_type", ""))
+    is_gemma3 = model_type in ("gemma3", "gemma3_text")
+    if adapter == "auto":
+        adapter = "gemma3" if is_gemma3 else "flat"
+    if adapter == "gemma3" and not is_gemma3:
+        raise ValueError(
+            f"{model_id}: adapter='gemma3' needs a Gemma 3 config, got "
+            f"{model_type!r}"
+        )
+    if adapter == "flat" and is_gemma3:
+        raise ValueError(
+            f"{model_id}: a Gemma 3 config needs adapter='gemma3', not 'flat'"
+        )
+
+    P.check_rope_type(config)
+    reason = RM.unsupported_architecture(text_config)
+    if reason:
+        raise RuntimeError(f"{model_id}: {reason}")
+
+    tokenizer = AutoTokenizer.from_pretrained(model_id, **pin)
+    prompts_payload = P.prompt_payload(tokenizer, prompts, max_tokens)
+    P.write_prompts(out / "prompts.json", prompts_payload)
+
+    meta = P.meta_model(config, torch_dtype)
+    expected = P.expected_geometry(
+        meta,
+        config,
+        model_id=model_id,
+        revision=revision,
+        prompt_sha256=prompts_payload["prompt_sha256"],
+        max_tokens=max_tokens,
+        adapter=adapter,
+    )
+    run_key = P.run_key(expected, prompts_payload["digest"], dtype)
+    n_layers = int(expected["n_layers"])
+    capture_layers = (
+        list(range(n_layers))
+        if layers is None
+        else sorted({int(layer) for layer in layers})
+    )
+    outside = [
+        layer for layer in capture_layers if layer < 0 or layer >= n_layers
+    ]
+    if outside:
+        raise ValueError(
+            f"capture layers {outside} are outside 0..{n_layers - 1}"
+        )
+    if n_stages is None:
+        n_stages = 8 if device == "xla" else 1
+
+    plan = P.plan_from_model(
+        meta,
+        config,
+        dtype_bytes=torch_dtype.itemsize,
+        n_stages=int(n_stages),
+        max_tokens=max_tokens,
+        reserve_bytes=int(reserve_gb * 1e9),
+        hbm_bytes=int(hbm_gb * 1e9),
+    )
+    P.enforce_fit(plan)
+    payload = P.plan_payload(
+        plan,
+        model_id=model_id,
+        revision=revision,
+        dtype=dtype,
+        max_tokens=max_tokens,
+        capture_layers=capture_layers,
+        n_prompts=len(prompts),
+        prompt_digest=prompts_payload["digest"],
+        n_heads=int(expected["n_heads"]),
+        head_dim=int(expected["head_dim"]),
+        xla_version=xla_version(),
+        expected=expected,
+        run_key=run_key,
+    )
+    plan = P.write_plan(out / "plan.json", payload)
+    print(
+        f"pipeline plan: {plan['n_stages']} stage(s), peak bytes "
+        f"{plan['peak_bytes']}, hbm {plan['hbm_bytes']}, "
+        f"reserve {plan['reserve_bytes']}"
+    )
+
+    from huggingface_hub import snapshot_download
+
+    snapshot = snapshot_download(repo_id=model_id, revision=revision)
+    error: str | None = None
+    try:
+        if device == "xla":
+            run_xla(
+                plan, prompts_payload, snapshot, out, dtype=dtype,
+                layers=capture_layers, resume=resume, timeout_s=timeout_s,
+            )
+        else:
+            run_local(
+                plan, prompts_payload, snapshot, out, dtype=dtype,
+                layers=capture_layers, resume=resume, timeout_s=timeout_s,
+            )
+    except Exception as exc:  # the manifest must survive a dead stage
+        error = f"{type(exc).__name__}: {exc}"
+    manifest = P.merge_manifests(out, plan, prompts_payload)
+    if error is not None:
+        manifest["pipeline"]["error"] = error
+        _atomic_json(manifest, out / "manifest.json")
+    return manifest
+
+
+def run_local(
+    plan: dict,
+    prompts: dict,
+    snapshot: str | Path,
+    out: str | Path,
+    *,
+    dtype: str,
+    layers: Sequence[int],
+    resume: bool,
+    timeout_s: float,
+) -> None:
+    """Run every stage in rank order on CPU; correctness, not a memory claim."""
+    import torch
+    from transformers import AutoConfig
+
+    from rope_attribution import pipeline as P
+
+    config = AutoConfig.from_pretrained(str(snapshot))
+    torch_dtype = getattr(torch, str(dtype))
+    weights = P.SafetensorsWeights(snapshot, dtype=torch_dtype)
+    for rank, (lo, hi) in enumerate(plan["ranges"]):
+        stage = P.build_stage(
+            weights, config, int(lo), int(hi), device="cpu", dtype=torch_dtype,
+        )
+        P.run_stage(
+            stage, plan, prompts, rank=rank, out=out, layers=layers,
+            resume=resume, device="cpu", is_xla=False, timeout_s=timeout_s,
+        )
+
+
+def run_xla(  # pragma: no cover - needs a TPU
+    plan: dict,
+    prompts: dict,
+    snapshot: str | Path,
+    out: str | Path,
+    *,
+    dtype: str,
+    layers: Sequence[int],
+    resume: bool,
+    timeout_s: float,
+) -> None:
+    """Spawn one process per stage; each holds only its own decoder layers."""
+    from torch_xla.distributed import xla_multiprocessing as xmp
+
+    xmp.spawn(
+        _xla_worker,
+        args=(plan, prompts, snapshot, out, dtype, layers, resume, timeout_s),
+        nprocs=int(plan["n_stages"]),
+        start_method="spawn",
+    )
+
+
+def _xla_worker(  # pragma: no cover - needs a TPU
+    index: int,
+    plan: dict,
+    prompts: dict,
+    snapshot: str | Path,
+    out: str | Path,
+    dtype: str,
+    layers: Sequence[int],
+    resume: bool,
+    timeout_s: float,
+) -> None:
+    import torch
+    import torch_xla.core.xla_model as xm
+    from transformers import AutoConfig
+
+    from rope_attribution import pipeline as P
+
+    device = xm.xla_device()
+    try:
+        info = xm.get_memory_info()
+    except TypeError:
+        info = xm.get_memory_info(device)
+    limit = min(int(info["bytes_limit"]), int(plan["hbm_bytes"]))
+    peak = int(plan["peak_bytes"][int(index)])
+    if peak > limit:
+        raise RuntimeError(
+            f"rank {index}: planned peak {peak} exceeds the device limit "
+            f"{limit}"
+        )
+
+    config = AutoConfig.from_pretrained(str(snapshot))
+    torch_dtype = getattr(torch, str(dtype))
+    weights = P.SafetensorsWeights(snapshot, dtype=torch_dtype)
+    lo, hi = plan["ranges"][int(index)]
+    stage = P.build_stage(
+        weights, config, int(lo), int(hi), device=device, dtype=torch_dtype,
+    )
+    P.run_stage(
+        stage, plan, prompts, rank=int(index), out=out, layers=layers,
+        resume=resume, device=device, is_xla=True, timeout_s=timeout_s,
+    )
+
+
 def extract(
     model_id: str,
     out: str | Path,
@@ -468,8 +777,34 @@ def extract(
     adapter: str = "auto",
     resume: bool = True,
     shard: str = "none",
+    n_stages: int | None = None,
+    hbm_gb: float = 16.0,
+    reserve_gb: float = 2.0,
+    timeout_s: float = 3600.0,
 ) -> dict:
-    """Load ``model_id`` once and call :func:`extract_from_loaded`."""
+    """Load ``model_id`` once and call :func:`extract_from_loaded`.
+
+    ``shard='pipeline'`` is dispatched before :func:`backend_info`, so the
+    parent process never initialises XLA for a layer-pipelined run: each stage
+    process does that itself.
+    """
+    if shard == "pipeline":
+        return extract_pipeline(
+            model_id,
+            out,
+            revision=revision,
+            prompts=prompts,
+            max_tokens=max_tokens,
+            layers=layers,
+            dtype=dtype,
+            device=device,
+            adapter=adapter,
+            resume=resume,
+            n_stages=n_stages,
+            hbm_gb=hbm_gb,
+            reserve_gb=reserve_gb,
+            timeout_s=timeout_s,
+        )
     info = backend_info()
     if device == "auto":
         device = "xla" if info["backend"] == "xla" else "cpu"
@@ -709,7 +1044,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--dtype", default="bfloat16", choices=sorted(("float32", "bfloat16", "float16")))
     parser.add_argument("--device", default="auto")
     parser.add_argument("--adapter", default="auto", choices=("auto", "flat", "gemma3"))
-    parser.add_argument("--shard", default="none", choices=("none", "fsdp", "tp"))
+    parser.add_argument(
+        "--shard", default="none", choices=("none", "fsdp", "tp", "pipeline")
+    )
+    parser.add_argument(
+        "--pipeline-stages",
+        type=int,
+        default=None,
+        help="layer stages; 8 on XLA, 1 on CPU unless given",
+    )
+    parser.add_argument("--pipeline-hbm-gb", type=float, default=16.0)
+    parser.add_argument("--pipeline-reserve-gb", type=float, default=2.0)
+    parser.add_argument("--pipeline-timeout-s", type=float, default=3600.0)
     parser.add_argument("--no-resume", action="store_true")
     parser.add_argument(
         "--smoke",
@@ -736,6 +1082,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         adapter=args.adapter,
         resume=not args.no_resume,
         shard=args.shard,
+        n_stages=args.pipeline_stages,
+        hbm_gb=args.pipeline_hbm_gb,
+        reserve_gb=args.pipeline_reserve_gb,
+        timeout_s=args.pipeline_timeout_s,
     )
     print(
         f"wrote {args.out / 'manifest.json'}: {len(manifest['chunks'])} chunks, "

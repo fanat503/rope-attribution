@@ -34,6 +34,22 @@ Mutation verdicts
   contain every key in that shard.  A stage must read only the tensors it
   keeps, so the index maps names to shards without touching the data and
   ``tensor`` asks the handle for exactly one name.
+* ``test_pipeline_refuses_a_local_checkpoint`` fails if the ``local:`` refusal
+  is removed, because the pipeline then plans a checkpoint whose loader is
+  single-process.
+* ``test_pipeline_refuses_cuda`` fails if cuda silently falls back to CPU,
+  because there is no GPU stage launcher and the run would be mislabelled.
+* ``test_pipeline_refuses_transformers_4`` fails if the transformers floor is
+  removed, because the 4.x decoder contract has no stage builder.
+* ``test_apply_sharding_refuses_pipeline`` fails if ``pipeline`` is routed
+  through the parameter-sharding path, because that marks tensors instead of
+  layers and needs torch_xla before any mode check.
+* ``test_pipeline_cli_exits_two_when_incomplete`` fails if the CLI returns 0 for
+  an incomplete manifest, because a scheduler then treats resumable chunks as a
+  finished artifact.
+* ``test_extract_dispatches_to_pipeline`` fails if ``extract`` calls
+  ``backend_info`` before dispatching, because the parent then initialises XLA
+  before ``xmp.spawn``.
 """
 
 from __future__ import annotations
@@ -310,3 +326,49 @@ def test_safetensors_source_reads_only_requested_keys(tmp_path, monkeypatch):
     weights.tensor("model.layers.0.self_attn.q_proj.weight")
     assert opened == ["model-00001-of-00002.safetensors"]
     assert requested == ["model.layers.0.self_attn.q_proj.weight"]
+
+
+def test_pipeline_refuses_a_local_checkpoint(tmp_path):
+    with pytest.raises(ValueError, match="own_model.load_own_checkpoint"):
+        TX.extract_pipeline("local:train_303m", tmp_path)
+
+
+def test_pipeline_refuses_cuda(tmp_path):
+    with pytest.raises(ValueError, match="cuda"):
+        TX.extract_pipeline("tiny/llama", tmp_path, device="cuda")
+
+
+def test_pipeline_refuses_transformers_4(monkeypatch, tmp_path):
+    monkeypatch.setattr(TX, "_transformers_major", lambda: 4)
+    with pytest.raises(RuntimeError, match="transformers >= 5"):
+        TX.extract_pipeline("tiny/llama", tmp_path)
+
+
+def test_apply_sharding_refuses_pipeline():
+    with pytest.raises(ValueError, match="per layer"):
+        TX.apply_sharding(object(), "pipeline")
+    with pytest.raises(ValueError, match="per layer"):
+        TX.sharding_spec(torch.zeros(4, 8), "pipeline")
+
+
+def test_pipeline_cli_exits_two_when_incomplete(monkeypatch, tmp_path):
+    partial = {"complete": False, "chunks": [], "n_layers": 2}
+    monkeypatch.setattr(TX, "extract_pipeline", lambda *a, **k: partial)
+    assert TX.main(["--model", "tiny/llama", "--out", str(tmp_path),
+                    "--shard", "pipeline"]) == 2
+
+
+def test_extract_dispatches_to_pipeline(monkeypatch, tmp_path):
+    called = {}
+
+    def boom():
+        raise AssertionError("backend_info called before dispatch")
+
+    monkeypatch.setattr(TX, "backend_info", boom)
+    monkeypatch.setattr(
+        TX,
+        "extract_pipeline",
+        lambda *a, **k: called.update(a=a, k=k) or {"complete": True},
+    )
+    TX.extract("tiny/llama", tmp_path, shard="pipeline", n_stages=2)
+    assert called["k"]["n_stages"] == 2
