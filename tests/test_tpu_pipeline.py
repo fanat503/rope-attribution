@@ -157,6 +157,11 @@ mutation breaks:
 * ``test_merge_ignores_a_stale_rank``: merging every rank regardless of
   ``run_key`` keeps the tampered rank's chunks and reports ``complete=True``; the
   run key is the only filter that keeps a stale prompt/ladder out of a new run.
+* ``test_merge_refuses_an_expected_mismatch``: bypassing the ``expected`` check
+  would merge two geometries under one run key and ``pytest.raises`` fails.
+  ``test_merge_tolerates_a_non_dict_prior_manifest``: without the non-dict guard
+  in ``read_manifest``, a valid-JSON list raises ``AttributeError`` from
+  ``.get`` instead of falling back to a fresh ``created_utc``.
 * ``test_pipeline_matches_full_llama`` / ``gemma2`` / ``gemma3`` / ``pythia`` /
   ``qwen3``: a wrong global layer offset or a wrong layer list breaks the
   stage, and a zeroed position ladder changes the captured q/k by order 1, so
@@ -918,6 +923,28 @@ def test_merge_ignores_a_stale_rank(tmp_path):
     assert manifest["pipeline"]["missing_ranks"] == [0]
 
 
+def test_merge_refuses_an_expected_mismatch(tmp_path):
+    stage, plan, prompts = _one_stage_fixture(tmp_path)
+    P.run_stage(stage, plan, prompts, rank=0, out=tmp_path,
+                layers=[0, 1], resume=False, device="cpu", is_xla=False)
+    path = tmp_path / "pipeline" / "rank-0.json"
+    rank = json.loads(path.read_text())
+    rank["expected"] = {**rank["expected"], "n_layers": 99}
+    path.write_text(json.dumps(rank))
+    with pytest.raises(RuntimeError, match="expected"):
+        P.merge_manifests(tmp_path, plan, prompts)
+
+
+def test_merge_tolerates_a_non_dict_prior_manifest(tmp_path):
+    stage, plan, prompts = _one_stage_fixture(tmp_path)
+    P.run_stage(stage, plan, prompts, rank=0, out=tmp_path,
+                layers=[0, 1], resume=False, device="cpu", is_xla=False)
+    (tmp_path / "manifest.json").write_text("[]")
+    manifest = P.merge_manifests(tmp_path, plan, prompts)
+    assert manifest["complete"] is True
+    assert manifest["created_utc"] == manifest["updated_utc"]
+
+
 def test_pipeline_matches_full_llama(tmp_path):
     model, manifest = _pipeline_chunks(tmp_path, _llama_config(), FixedTokenizer(5))
     _assert_matches_live(model, manifest, tmp_path, FixedTokenizer(5))
@@ -957,6 +984,7 @@ def test_merged_manifest_loads_as_an_extracted_loaded(tmp_path):
     """
     model, _manifest = _pipeline_chunks(
         tmp_path, _llama_config(), FixedTokenizer(5))
+    assert _manifest["complete"] is True
     loaded = TX.extracted_loaded(tmp_path / "manifest.json")
     got = loaded.collect("hello")
     live = RM.collect(RM.Loaded("tiny", model, FixedTokenizer(5)), "hello")

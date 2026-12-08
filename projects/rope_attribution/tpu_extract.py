@@ -512,6 +512,10 @@ def extract(
 def read_manifest(path: str | Path) -> dict:
     """Read and minimally validate an extraction manifest."""
     data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(
+            f"{path}: expected a JSON object, got {type(data).__name__}"
+        )
     if data.get("schema") != SCHEMA:
         raise ValueError(
             f"{path}: schema is {data.get('schema')!r}, expected {SCHEMA!r}"
