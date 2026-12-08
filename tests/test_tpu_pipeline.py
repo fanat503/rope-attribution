@@ -159,12 +159,21 @@ mutation breaks:
   run key is the only filter that keeps a stale prompt/ladder out of a new run.
 * ``test_pipeline_matches_full_llama`` / ``gemma2`` / ``gemma3`` / ``pythia`` /
   ``qwen3``: a wrong global layer offset or a wrong layer list breaks the
-  stage, and a skipped QK-norm (gemma3/qwen3), a contiguous fused-QKV split
-  (pythia) or a zeroed position ladder changes the captured q/k by order 1, so
+  stage, and a zeroed position ladder changes the captured q/k by order 1, so
   the comparison with the full live model fails. Each family exercises a
-  distinct adapter on the same merge-and-compare path. Note the live oracle
-  shares ``RM._qkv_projector``/``split_fused_qkv``, so those two mutations must
-  be applied to the pipeline call site, not to the shared helper.
+  distinct adapter on the same merge-and-compare path. The Gemma fixtures use
+  six layers split 3+3: a stage with several real layers is the deployment
+  shape, and an odd offset is what makes a trimmed ``base.layers`` select the
+  wrong mask (and, for Gemma 3, the wrong per-type ladder) for a layer that
+  feeds a later capture. Slicing ``base.layers`` therefore fails both Gemma
+  tests; a 2-layer/2-stage fixture hides it because the wrong mask lands on the
+  final layer, whose mask never reaches a captured q/k. The live oracle shares
+  ``RM._qkv_projector``/``split_fused_qkv``, so those two mutations are NOT
+  detected here: they are caught by
+  ``test_real_model.py::test_qk_normalised_checkpoint_captures_the_post_norm_vector``
+  and ``::test_fused_qkv_is_split_per_head_not_in_contiguous_thirds``. The
+  pipeline-side variants (skip the norm at the call site, contiguous fused
+  split at the call site) remain this test's transport detectors.
 * ``test_one_stage_pipeline_equals_the_extractor``: sending ``inputs_embeds`` on
   rank 0 or zeroing ``position_ids`` changes the captured heads, so the
   comparison with ``extract_from_loaded`` fails. One stage makes the two graphs
@@ -728,16 +737,24 @@ def test_stage_refuses_a_plan_mismatch(tmp_path):
 
 
 def _gemma2_config():
+    """Six layers split 3+3: a multi-layer stage with an odd mask offset."""
     return Gemma2Config(
         vocab_size=128, hidden_size=32, intermediate_size=64,
-        num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
+        num_hidden_layers=6, num_attention_heads=4, num_key_value_heads=2,
         head_dim=8, max_position_embeddings=32,
         sliding_window=4, sliding_window_pattern=2,
     )
 
 
 def _gemma3_config():
-    return _gemma3_text_config()
+    """Six layers split 3+3; ``_gemma3_text_config`` stays two for geometry."""
+    return Gemma3TextConfig(
+        num_hidden_layers=6, hidden_size=32, intermediate_size=64,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=8,
+        vocab_size=64, max_position_embeddings=32,
+        sliding_window=4, sliding_window_pattern=2,
+        layer_types=["sliding_attention", "full_attention"] * 3,
+    )
 
 
 def _pythia_config():
@@ -758,7 +775,8 @@ def _qwen3_config():
     )
 
 
-def _pipeline_chunks(out, config, tokenizer, *, n_stages=2, model=None):
+def _pipeline_chunks(out, config, tokenizer, *, n_stages=2, model=None,
+                     expected_ranges=None):
     """Build a plan, run every stage over the full model's weights, merge."""
     if model is None:
         model_type = str(getattr(config, "model_type", ""))
@@ -795,6 +813,8 @@ def _pipeline_chunks(out, config, tokenizer, *, n_stages=2, model=None):
         expected=expected, run_key=key,
     )
     plan = P.write_plan(out / "plan.json", payload)
+    if expected_ranges is not None:
+        assert [list(row) for row in plan["ranges"]] == expected_ranges
     weights = P.DictWeights(model.state_dict(), dtype=torch.float32)
     for rank, (lo, hi) in enumerate(plan["ranges"]):
         stage = P.build_stage(
@@ -899,12 +919,16 @@ def test_pipeline_matches_full_llama(tmp_path):
 
 
 def test_pipeline_matches_full_gemma2(tmp_path):
-    model, manifest = _pipeline_chunks(tmp_path, _gemma2_config(), FixedTokenizer(12))
+    model, manifest = _pipeline_chunks(
+        tmp_path, _gemma2_config(), FixedTokenizer(12),
+        expected_ranges=[[0, 3], [3, 6]])
     _assert_matches_live(model, manifest, tmp_path, FixedTokenizer(12))
 
 
 def test_pipeline_matches_full_gemma3(tmp_path):
-    model, manifest = _pipeline_chunks(tmp_path, _gemma3_config(), FixedTokenizer(12))
+    model, manifest = _pipeline_chunks(
+        tmp_path, _gemma3_config(), FixedTokenizer(12),
+        expected_ranges=[[0, 3], [3, 6]])
     _assert_matches_live(model, manifest, tmp_path, FixedTokenizer(12))
 
 
