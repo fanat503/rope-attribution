@@ -44,6 +44,9 @@ Mutation verdicts
 * ``test_apply_sharding_refuses_pipeline`` fails if ``pipeline`` is routed
   through the parameter-sharding path, because that marks tensors instead of
   layers and needs torch_xla before any mode check.
+* ``test_pipeline_refuses_an_unknown_adapter`` fails if an adapter string
+  outside ``auto``/``flat``/``gemma3`` reaches the stage builder, because the
+  plan then records an adapter no stage can honour.
 * ``test_pipeline_cli_exits_two_when_incomplete`` fails if the CLI returns 0 for
   an incomplete manifest, because a scheduler then treats resumable chunks as a
   finished artifact.
@@ -55,6 +58,12 @@ Mutation verdicts
   (``complete`` is false) or the captured q/k differ from the live model.  It is
   the only end-to-end test of the CPU executor; the refusal tests never reach
   it.
+* ``test_extract_pipeline_writes_the_plan_before_downloading`` fails if the
+  plan or prompts land outside ``out/pipeline/``, if the plan records the
+  requested revision instead of the resolved commit, or if the snapshot is
+  fetched before the plan is written.
+* ``test_write_rank_error_leaves_the_polled_marker`` fails if the shared writer
+  stops producing the schema and fields a downstream rank reports on.
 """
 
 from __future__ import annotations
@@ -356,6 +365,13 @@ def test_apply_sharding_refuses_pipeline():
         TX.sharding_spec(torch.zeros(4, 8), "pipeline")
 
 
+def test_pipeline_refuses_an_unknown_adapter(tmp_path):
+    with pytest.raises(ValueError, match="adapter"):
+        TX.extract_pipeline(
+            "tiny/llama", tmp_path, device="cpu", adapter="bogus"
+        )
+
+
 def test_pipeline_cli_exits_two_when_incomplete(monkeypatch, tmp_path):
     partial = {"complete": False, "chunks": [], "n_layers": 2}
     monkeypatch.setattr(TX, "extract_pipeline", lambda *a, **k: partial)
@@ -423,7 +439,7 @@ def test_run_local_executes_a_saved_checkpoint(tmp_path) -> None:
             run_key=P.run_key(expected, payload["digest"], "float32"),
         ),
     )
-    TX.run_local(
+    P.run_local(
         plan,
         payload,
         snapshot,
@@ -440,3 +456,78 @@ def test_run_local_executes_a_saved_checkpoint(tmp_path) -> None:
         q, k = TX.load_chunk(manifest, 0, layer, root=out)
         assert np.allclose(q, live.q_hat[layer], atol=1e-5, rtol=1e-4)
         assert np.allclose(k, live.k_hat[layer], atol=1e-5, rtol=1e-4)
+
+
+def test_extract_pipeline_writes_the_plan_before_downloading(monkeypatch, tmp_path):
+    transformers = pytest.importorskip("transformers")
+    hub = pytest.importorskip("huggingface_hub")
+    cfg = transformers.LlamaConfig(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+        max_position_embeddings=32,
+    )
+    commit = "0123456789abcdef0123456789abcdef01234567"
+    cfg._commit_hash = commit
+    events = []
+
+    monkeypatch.setattr(
+        transformers.AutoConfig,
+        "from_pretrained",
+        lambda *a, **k: (events.append("config"), cfg)[1],
+    )
+    monkeypatch.setattr(
+        transformers.AutoTokenizer,
+        "from_pretrained",
+        lambda *a, **k: StubTokenizer(),
+    )
+    monkeypatch.setattr(
+        hub,
+        "snapshot_download",
+        lambda *a, **k: (
+            events.append(("download", k.get("revision"))),
+            str(tmp_path / "snapshot"),
+        )[1],
+    )
+    monkeypatch.setattr(
+        P, "run_local", lambda *a, **k: events.append("run_local")
+    )
+    real_write_plan = P.write_plan
+
+    def write_plan(path, payload):
+        events.append("plan")
+        return real_write_plan(path, payload)
+
+    monkeypatch.setattr(P, "write_plan", write_plan)
+
+    manifest = TX.extract_pipeline(
+        "tiny/llama", tmp_path / "out", device="cpu"
+    )
+
+    plan_path = tmp_path / "out" / "pipeline" / "plan.json"
+    prompts_path = tmp_path / "out" / "pipeline" / "prompts.json"
+    assert plan_path.exists()
+    assert prompts_path.exists()
+    assert not (tmp_path / "out" / "plan.json").exists()
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    assert plan["revision"] == commit
+    assert events == ["config", "plan", ("download", commit), "run_local"]
+    assert manifest["complete"] is False
+
+
+def test_write_rank_error_leaves_the_polled_marker(tmp_path):
+    P.write_rank_error(tmp_path, 3, (6, 9), RuntimeError("boom"))
+    marker = json.loads(
+        (tmp_path / "pipeline" / "rank-3.error.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert marker["schema"] == "rope_attribution/tpu_extract_error/v1"
+    assert marker["rank"] == 3
+    assert marker["stage"] == [6, 9]
+    assert marker["exception"] == "RuntimeError"
+    assert marker["message"] == "boom"

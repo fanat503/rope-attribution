@@ -70,6 +70,8 @@ existing readers, so ``read_manifest`` and ``extracted_loaded`` stay unchanged.
 from __future__ import annotations
 
 import hashlib
+import importlib.metadata
+import importlib.util
 import json
 import os
 import tempfile
@@ -1326,6 +1328,31 @@ def merge_manifests(
     return merged
 
 
+def write_rank_error(
+    out: str | Path,
+    rank: int,
+    stage_range: Sequence[int],
+    exc: BaseException,
+) -> None:
+    """Write the marker a downstream rank polls before its boundary.
+
+    ``run_stage`` and the XLA worker share this writer, so a failure before the
+    forward (the HBM re-check, a missing tensor, a bad config) aborts the next
+    stage immediately instead of letting it poll to the timeout.
+    """
+    _atomic_json(
+        {
+            "schema": _RANK_ERROR_SCHEMA,
+            "rank": int(rank),
+            "stage": [int(stage_range[0]), int(stage_range[1])],
+            "exception": type(exc).__name__,
+            "message": str(exc),
+            "timestamp": TX._utc_now(),
+        },
+        Path(out) / "pipeline" / f"rank-{int(rank)}.error.json",
+    )
+
+
 def run_stage(
     stage: Stage,
     plan: dict,
@@ -1354,7 +1381,6 @@ def run_stage(
     out = Path(out)
     pipeline_dir = out / "pipeline"
     rank_path = pipeline_dir / f"rank-{rank}.json"
-    error_path = pipeline_dir / f"rank-{rank}.error.json"
     stage_range = [int(stage.lo), int(stage.hi)]
 
     try:
@@ -1560,15 +1586,147 @@ def run_stage(
             current = write_manifest()
         return current
     except Exception as exc:
-        _atomic_json(
-            {
-                "schema": _RANK_ERROR_SCHEMA,
-                "rank": rank,
-                "stage": stage_range,
-                "exception": type(exc).__name__,
-                "message": str(exc),
-                "timestamp": TX._utc_now(),
-            },
-            error_path,
-        )
+        write_rank_error(out, rank, stage_range, exc)
         raise
+
+
+def xla_present() -> bool:
+    """Whether ``torch_xla`` is installed, without importing it."""
+    return importlib.util.find_spec("torch_xla") is not None
+
+
+def xla_version() -> str:
+    """The installed torch_xla version, or ``""`` when it is absent."""
+    if not xla_present():
+        return ""
+    try:
+        return importlib.metadata.version("torch_xla")
+    except importlib.metadata.PackageNotFoundError:
+        return ""
+
+
+def run_local(
+    plan: dict,
+    prompts: dict,
+    snapshot: str | Path,
+    out: str | Path,
+    *,
+    dtype: str,
+    layers: Sequence[int],
+    resume: bool,
+    timeout_s: float,
+) -> None:
+    """Run every stage in rank order on CPU; correctness, not a memory claim."""
+    from transformers import AutoConfig
+
+    config = AutoConfig.from_pretrained(str(snapshot))
+    torch_dtype = getattr(torch, str(dtype))
+    weights = SafetensorsWeights(snapshot, dtype=torch_dtype)
+    for rank, (lo, hi) in enumerate(plan["ranges"]):
+        stage = build_stage(
+            weights,
+            config,
+            int(lo),
+            int(hi),
+            device="cpu",
+            dtype=torch_dtype,
+            planned_bytes=int(plan["stage_bytes"][rank]),
+        )
+        run_stage(
+            stage,
+            plan,
+            prompts,
+            rank=rank,
+            out=out,
+            layers=layers,
+            resume=resume,
+            device="cpu",
+            is_xla=False,
+            timeout_s=timeout_s,
+        )
+
+
+def run_xla(  # pragma: no cover - needs a TPU
+    plan: dict,
+    prompts: dict,
+    snapshot: str | Path,
+    out: str | Path,
+    *,
+    dtype: str,
+    layers: Sequence[int],
+    resume: bool,
+    timeout_s: float,
+) -> None:
+    """Spawn one process per stage; each holds only its own decoder layers."""
+    from torch_xla.distributed import xla_multiprocessing as xmp
+
+    xmp.spawn(
+        _xla_worker,
+        args=(plan, prompts, snapshot, out, dtype, layers, resume, timeout_s),
+        nprocs=int(plan["n_stages"]),
+        start_method="spawn",
+    )
+
+
+def _xla_worker(  # pragma: no cover - needs a TPU
+    index: int,
+    plan: dict,
+    prompts: dict,
+    snapshot: str | Path,
+    out: str | Path,
+    dtype: str,
+    layers: Sequence[int],
+    resume: bool,
+    timeout_s: float,
+) -> None:
+    import torch_xla.core.xla_model as xm
+    from transformers import AutoConfig
+
+    rank = int(index)
+    lo, hi = (int(value) for value in plan["ranges"][rank])
+    try:
+        device = xm.xla_device()
+        limit = int(plan["hbm_bytes"])
+        try:
+            try:
+                info = xm.get_memory_info()
+            except TypeError:
+                info = xm.get_memory_info(device)
+            limit = min(int(info["bytes_limit"]), limit)
+        except (AttributeError, KeyError, TypeError):
+            # The plan's configured limit is the fallback the spec records.
+            pass
+        peak = int(plan["peak_bytes"][rank])
+        if peak > limit:
+            raise RuntimeError(
+                f"rank {rank}: planned peak {peak} exceeds the device limit "
+                f"{limit}"
+            )
+
+        config = AutoConfig.from_pretrained(str(snapshot))
+        torch_dtype = getattr(torch, str(dtype))
+        weights = SafetensorsWeights(snapshot, dtype=torch_dtype)
+        stage = build_stage(
+            weights,
+            config,
+            lo,
+            hi,
+            device=device,
+            dtype=torch_dtype,
+            planned_bytes=int(plan["stage_bytes"][rank]),
+        )
+    except Exception as exc:
+        write_rank_error(out, rank, (lo, hi), exc)
+        raise
+    run_stage(
+        stage,
+        plan,
+        prompts,
+        rank=rank,
+        out=out,
+        layers=layers,
+        resume=resume,
+        device=device,
+        is_xla=True,
+        timeout_s=timeout_s,
+    )
