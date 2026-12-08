@@ -121,6 +121,10 @@ mutation breaks:
 * ``test_boundary_timeout_names_the_producer``: omitting the producer rank,
   prompt, or layer directory from the ``TimeoutError`` message makes the regex
   fail; the message is the only trace of which worker stalled.
+* ``test_boundary_sees_an_error_marker_written_while_polling``: checking the
+  marker only before the wait lets a producer that dies mid-poll run the
+  consumer to its timeout, so the expected ``RuntimeError`` is a
+  ``TimeoutError`` instead.
 * ``test_expected_manifest_counts_global_layers``: using ``len(attns)`` instead
   of ``config.num_hidden_layers`` makes a one-layer stage advertise one layer,
   so the manifest's ``n_layers`` and ladder row count no longer describe the
@@ -607,6 +611,21 @@ def test_boundary_timeout_names_the_producer(tmp_path):
     with pytest.raises(TimeoutError, match="rank 2.*prompt 1.*after-layer-003"):
         P.read_boundary(tmp_path, after_layer=3, prompt=1, n_tokens=5,
                         timeout_s=0.0, producer_rank=2)
+
+
+def test_boundary_sees_an_error_marker_written_while_polling(
+    tmp_path, monkeypatch
+):
+    marker = tmp_path / "pipeline" / "rank-0.error.json"
+
+    def fake_sleep(_seconds):
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("producer died", encoding="utf-8")
+
+    monkeypatch.setattr(P.time, "sleep", fake_sleep)
+    with pytest.raises(RuntimeError, match="producer failed"):
+        P.read_boundary(tmp_path, after_layer=3, prompt=0, n_tokens=5,
+                        timeout_s=1.0, producer_rank=0, error_path=marker)
 
 
 def test_verify_boundary_is_false_for_a_malformed_sidecar(tmp_path):

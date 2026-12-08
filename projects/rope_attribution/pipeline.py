@@ -1128,19 +1128,25 @@ def read_boundary(
     """Wait for one boundary and return its float32 ``(1, T, H)`` values.
 
     A producer that died on a catchable exception leaves an error marker; it is
-    checked first so a downstream stage raises at once instead of polling to
-    the timeout.  Otherwise the sidecar is polled every 0.2 s.  Once it exists,
-    a ``n_tokens`` or hash disagreement is an immediate error: retrying would
-    hide a corrupted or foreign file.
+    checked before the wait and again on every poll, so a downstream stage
+    raises at once instead of polling to the timeout even when the marker
+    appears after the wait starts.  Otherwise the sidecar is polled every 0.2 s.
+    Once it exists, a ``n_tokens`` or hash disagreement is an immediate error:
+    retrying would hide a corrupted or foreign file.
     """
-    if error_path is not None and Path(error_path).exists():
-        raise RuntimeError(
-            f"{error_path}: producer failed: "
-            f"{Path(error_path).read_text(encoding='utf-8')}"
-        )
+
+    def producer_error() -> None:
+        if error_path is not None and Path(error_path).exists():
+            raise RuntimeError(
+                f"{error_path}: producer failed: "
+                f"{Path(error_path).read_text(encoding='utf-8')}"
+            )
+
+    producer_error()
     path, sidecar_path = boundary_paths(root, after_layer, prompt)
     deadline = time.monotonic() + float(timeout_s)
     while not sidecar_path.exists():
+        producer_error()
         if time.monotonic() >= deadline:
             raise TimeoutError(
                 f"rank {producer_rank} did not write prompt {prompt} in "

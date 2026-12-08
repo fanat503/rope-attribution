@@ -35,12 +35,14 @@ Mutation verdicts
   keeps, so the index maps names to shards without touching the data and
   ``tensor`` asks the handle for exactly one name.
 * ``test_pipeline_refuses_a_local_checkpoint`` fails if the ``local:`` refusal
-  is removed, because the pipeline then plans a checkpoint whose loader is
-  single-process.
+  is removed, because the call then proceeds to the Hub, which rejects the
+  ``local:train_303m`` id with ``OSError`` instead of the matched ``ValueError``.
 * ``test_pipeline_refuses_cuda`` fails if cuda silently falls back to CPU,
-  because there is no GPU stage launcher and the run would be mislabelled.
+  because the call then fetches ``tiny/llama`` from the Hub and no ``ValueError``
+  matching ``cuda`` is raised.
 * ``test_pipeline_refuses_transformers_4`` fails if the transformers floor is
-  removed, because the 4.x decoder contract has no stage builder.
+  removed, because the call then goes to the Hub and no ``RuntimeError``
+  matching ``transformers >= 5`` is raised.
 * ``test_apply_sharding_refuses_pipeline`` fails if ``pipeline`` is routed
   through the parameter-sharding path, because that marks tensors instead of
   layers and needs torch_xla before any mode check.
@@ -483,7 +485,8 @@ def test_extract_pipeline_writes_the_plan_before_downloading(monkeypatch, tmp_pa
     monkeypatch.setattr(
         transformers.AutoTokenizer,
         "from_pretrained",
-        lambda *a, **k: StubTokenizer(),
+        lambda *a, **k: (events.append(("tokenizer", k.get("revision"))),
+                         StubTokenizer())[1],
     )
     monkeypatch.setattr(
         hub,
@@ -515,7 +518,13 @@ def test_extract_pipeline_writes_the_plan_before_downloading(monkeypatch, tmp_pa
     assert not (tmp_path / "out" / "plan.json").exists()
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     assert plan["revision"] == commit
-    assert events == ["config", "plan", ("download", commit), "run_local"]
+    assert events == [
+        "config",
+        ("tokenizer", commit),
+        "plan",
+        ("download", commit),
+        "run_local",
+    ]
     assert manifest["complete"] is False
 
 
