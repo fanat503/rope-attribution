@@ -174,6 +174,11 @@ mutation breaks:
   and ``::test_fused_qkv_is_split_per_head_not_in_contiguous_thirds``. The
   pipeline-side variants (skip the norm at the call site, contiguous fused
   split at the call site) remain this test's transport detectors.
+* ``test_merged_manifest_loads_as_an_extracted_loaded``: the merge output must
+  load through the campaign's extracted path. Dropping ``prompts`` or
+  ``freqs_by_layer`` from the merged manifest makes ``read_manifest`` raise, and
+  a wrong chunk row breaks the live comparison. The other
+  ``extracted_loaded`` tests cover only extractor-written manifests.
 * ``test_one_stage_pipeline_equals_the_extractor``: sending ``inputs_embeds`` on
   rank 0 or zeroing ``position_ids`` changes the captured heads, so the
   comparison with ``extract_from_loaded`` fails. One stage makes the two graphs
@@ -940,6 +945,26 @@ def test_pipeline_matches_full_pythia(tmp_path):
 def test_pipeline_matches_full_qwen3(tmp_path):
     model, manifest = _pipeline_chunks(tmp_path, _qwen3_config(), FixedTokenizer(5))
     _assert_matches_live(model, manifest, tmp_path, FixedTokenizer(5))
+
+
+def test_merged_manifest_loads_as_an_extracted_loaded(tmp_path):
+    """The merge output must feed the campaign's extracted-loader path.
+
+    Every other ``extracted_loaded`` test reads a manifest written by the
+    single-process extractor. This one reads the merged pipeline manifest: a
+    missing ``prompts``, ``freqs_by_layer`` or geometry key would raise there,
+    and a wrong chunk row would break the live comparison.
+    """
+    model, _manifest = _pipeline_chunks(
+        tmp_path, _llama_config(), FixedTokenizer(5))
+    loaded = TX.extracted_loaded(tmp_path / "manifest.json")
+    got = loaded.collect("hello")
+    live = RM.collect(RM.Loaded("tiny", model, FixedTokenizer(5)), "hello")
+    for layer in range(model.config.num_hidden_layers):
+        assert np.allclose(got.q_hat[layer], live.q_hat[layer],
+                           atol=1e-5, rtol=1e-4)
+        assert np.allclose(got.k_hat[layer], live.k_hat[layer],
+                           atol=1e-5, rtol=1e-4)
 
 
 def test_one_stage_pipeline_equals_the_extractor(tmp_path):
