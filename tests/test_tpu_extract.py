@@ -50,6 +50,11 @@ Mutation verdicts
 * ``test_extract_dispatches_to_pipeline`` fails if ``extract`` calls
   ``backend_info`` before dispatching, because the parent then initialises XLA
   before ``xmp.spawn``.
+* ``test_run_local_executes_a_saved_checkpoint`` fails if ``run_local`` does not
+  build and run its stage, because the merge then has no chunk files
+  (``complete`` is false) or the captured q/k differ from the live model.  It is
+  the only end-to-end test of the CPU executor; the refusal tests never reach
+  it.
 """
 
 from __future__ import annotations
@@ -372,3 +377,66 @@ def test_extract_dispatches_to_pipeline(monkeypatch, tmp_path):
     )
     TX.extract("tiny/llama", tmp_path, shard="pipeline", n_stages=2)
     assert called["k"]["n_stages"] == 2
+
+
+def test_run_local_executes_a_saved_checkpoint(tmp_path) -> None:
+    loaded = _tiny_llama()
+    snapshot = tmp_path / "snapshot"
+    loaded.model.save_pretrained(snapshot)
+    out = tmp_path / "out"
+
+    payload = P.prompt_payload(loaded.tokenizer, ["hello"], 5)
+    meta = P.meta_model(loaded.model.config, torch.float32)
+    expected = P.expected_geometry(
+        meta,
+        loaded.model.config,
+        model_id="tiny/llama",
+        revision=None,
+        prompt_sha256=payload["prompt_sha256"],
+        max_tokens=5,
+        adapter="flat",
+    )
+    stage_plan = P.plan_from_model(
+        meta,
+        loaded.model.config,
+        dtype_bytes=4,
+        n_stages=1,
+        max_tokens=5,
+        reserve_bytes=2_000_000_000,
+        hbm_bytes=16_000_000_000,
+    )
+    plan = P.write_plan(
+        out / "plan.json",
+        P.plan_payload(
+            stage_plan,
+            model_id="tiny/llama",
+            revision=None,
+            dtype="float32",
+            max_tokens=5,
+            capture_layers=[0, 1],
+            n_prompts=1,
+            prompt_digest=payload["digest"],
+            n_heads=4,
+            head_dim=8,
+            xla_version="",
+            expected=expected,
+            run_key=P.run_key(expected, payload["digest"], "float32"),
+        ),
+    )
+    TX.run_local(
+        plan,
+        payload,
+        snapshot,
+        out,
+        dtype="float32",
+        layers=[0, 1],
+        resume=False,
+        timeout_s=0.0,
+    )
+    manifest = P.merge_manifests(out, plan, payload)
+    assert manifest["complete"] is True
+    live = RM.collect(loaded, "hello")
+    for layer in range(2):
+        q, k = TX.load_chunk(manifest, 0, layer, root=out)
+        assert np.allclose(q, live.q_hat[layer], atol=1e-5, rtol=1e-4)
+        assert np.allclose(k, live.k_hat[layer], atol=1e-5, rtol=1e-4)
