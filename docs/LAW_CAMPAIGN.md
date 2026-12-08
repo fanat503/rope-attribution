@@ -282,6 +282,52 @@ measurement program.
   a text edit is a new campaign version rather than a silent change. The
   registry and the prompt manifest are checked by the test suite.
 
+### Pipeline sharding
+
+`tpu_extract.py --shard pipeline` keeps one contiguous range of decoder layers
+on each process, so a TPU v5e-8 run holds each layer once across the eight
+chips instead of reloading the whole model per shard. The order is fixed: the
+config and the tokenizer are read first, `pipeline/prompts.json` and
+`pipeline/plan.json` are written, and only then is the snapshot downloaded. The
+plan records the resolved commit, the per-stage `stage_bytes` and `peak_bytes`,
+and `enforce_fit` refuses a stage over the per-chip HBM limit before any weight
+exists on disk. Eight stages is the XLA default; `--pipeline-stages` may be any
+value from 1 to the number of layers, and the CPU path runs all stages in rank
+order in one process.
+
+Each rank writes `pipeline/rank-{r}.json` and the hidden-state boundary under
+`pipeline/boundaries/after-layer-{i:03d}/prompt-{p:02d}.npz` with a JSON
+sidecar carrying `n_tokens`, shape, source dtype and SHA-256. The boundary is
+float32 regardless of the compute dtype, so the transport is lossless for
+bfloat16 and float32 alike. `run_stage` checks the range, the expected geometry,
+the run key and the plan digest before any forward. A finished prompt resumes
+only when its boundary and every selected chunk still hash-match; a failure
+leaves `pipeline/rank-{r}.error.json`, and a downstream rank raises on that
+marker instead of polling to the timeout. The merge unions rank chunks by
+`(prompt, layer)` and writes the existing `rope_attribution/tpu_extract/v1`
+manifest with a `sharding` block. `plan_sha256` is provenance, not a merge
+filter: the run key already pins geometry, prompt digest and dtype, and the
+stage count and ranges are split-independent.
+
+The pipeline needs `transformers >= 5` because `SkipLayer` matches the 5.x
+decoder-layer convention; the single-process extractor keeps its wider floor.
+The owner-run order is CPU Pythia-160M (two stages, `--smoke`), TPU Pythia-160M
+(two stages, then eight, no `--smoke`), Qwen3-8B-Base (eight stages), and only
+then the gated rows. A stage that does not fit is reported with its number, the
+planned `peak_bytes` and the live `xm.get_memory_info()`; the stage count is
+never silently reduced.
+
+Two honesty limits belong here rather than in a success claim. The parent's
+pre-download gate uses the configured HBM limit, and each worker re-checks the
+live limit after `xm.xla_device()`; the actual allocator peak is logged, not
+used as a hard gate, until the owner's TPU smoke exists. The stage-level rotary
+check rebuilds the ladder from the config, so it is a builder-consistency check,
+not a detector of a checkpoint whose non-persistent live buffer disagrees with
+its config. The real protections are the pre-download flat rope-type gate and
+the single-process live-ladder read. Llama-3.1-8B is blocked by its flat
+`llama3` rope type, not by sharding; the own 303M is out of scope for the
+pipeline because its loader is single-process and the checkpoint does not exist.
+
 The drift gate is separate from the per-push CI. `scripts/check_campaign_drift.py`
 compares a fresh artifact with the committed one on the campaign block, the
 model set, the head counts and nine headline numbers, with a tolerance far below

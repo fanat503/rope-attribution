@@ -82,7 +82,7 @@ the suite.
 
 ```bash
 pip install -e . && pip install -r requirements-dev.txt
-pytest -q                                        # 1968 tests (CPU-only install)
+pytest -q                                        # 2028 tests (CPU-only install)
 python -m projects.rope_attribution.experiments  # results/measurements.json
 python -m projects.rope_attribution.statistics  # results/statistics.json
 python -m projects.rope_attribution.sensitivity  # results/sensitivity.json
@@ -129,6 +129,32 @@ fresh file and compares it with the committed artifact via
 pre-RoPE Q/K vectors and the per-layer ladders into a resumable manifest; the
 campaign measures the extracted arrays through the same adapter
 (`adapter: "extracted"`).
+
+`--shard pipeline` runs the extractor as a layer pipeline: each process holds
+one contiguous range of decoder layers, the plan and its per-stage HBM estimate
+are written before a weight is downloaded, and a stage whose planned peak
+exceeds the per-chip limit is refused instead of being left to OOM. Every stage
+still runs every layer; `--pipeline-stages` only chooses where to cut, with
+eight stages on XLA and one on CPU. Hidden states cross a stage boundary as
+float32 `.npz` files with a JSON sidecar, so a finished stage resumes and a
+failed one leaves a named error marker for the next. `--shard fsdp` still exists
+but does **not** lower the load peak, and `--shard tp` is refused. The smoke
+still runs all twelve Pythia layers; it captures the first two so one boundary
+round-trip is exercised. The CPU smoke, then the full four-stage run:
+
+```bash
+python -m rope_attribution.tpu_extract \
+  --model EleutherAI/pythia-160m \
+  --revision 50f5173d932e8e61f858120bcb800b97af589f46 \
+  --out .tmp/extract-pythia-smoke \
+  --dtype float32 --device cpu --shard pipeline --pipeline-stages 2 --smoke
+
+python -m rope_attribution.tpu_extract \
+  --model EleutherAI/pythia-160m \
+  --revision 50f5173d932e8e61f858120bcb800b97af589f46 \
+  --out .tmp/extract-pythia-pipeline \
+  --dtype float32 --device cpu --shard pipeline --pipeline-stages 4
+```
 
 The two artifacts that carry the structural claims - `measurements.json` and
 `statistics.json` - are recomputed by the test suite on every run and compared
@@ -305,7 +331,7 @@ projects/rope_attribution/
   real_model.py   identities re-measured on three trained checkpoints
   figures.py      the figure set, values computed at run time or read from the
                   results/ artifacts
-tests/            1968 tests (CPU-only install)
+tests/            2028 tests (CPU-only install)
 figures/          sixteen figures, each with a CSV sidecar
 results/          measurements.json  (structural facts)
                     statistics.json          (grid-independence, seed spread)

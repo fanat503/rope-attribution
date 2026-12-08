@@ -430,9 +430,13 @@ the runbook checks free space before starting.
 
 ### 4.6 Manifest merge
 
-The parent reads every `pipeline/rank-*.json` whose `run_key` and `plan_sha256`
-match the current plan, unions their chunks by `(prompt, layer)`, and verifies
-each chunk's hash against the file on disk. A chunk row whose file is missing
+The parent reads every `pipeline/rank-*.json` whose `run_key` matches the
+current plan and whose `expected` equals the plan's, a hard gate, unions their
+chunks by `(prompt, layer)`, and verifies each chunk's hash against the file on
+disk. The plan's `plan_sha256` is recorded in the merged manifest for
+provenance, not used as a filter: the run key already pins geometry, prompt
+digest and dtype, and the stage count and ranges are split-independent. A chunk
+row whose file is missing
 or whose hash does not match is dropped and the merged manifest is incomplete,
 so a rerun can replace it. Two rank manifests that both claim the same key with
 **different** hashes are a hard error, not last-writer-wins. The merged `manifest.json` keeps the
@@ -758,15 +762,18 @@ Pythia-410M → Qwen3-8B → Gemma-2-2B → Llama-3.1-8B → own 303M → Gemma-
 * **Llama-3.1-8B's `llama3` rope scaling is not the flat theta ladder.** The
   existing `validate_config` compares the checkpoint's live `inv_freq` with
   `inv_freq(rope_dim, theta)` and returns `config_matches_checkpoint = False`
-  for a frequency-scaled ladder. This spec adds two gates: a config-level
-  refusal of a flat `rope_type` other than `default` (so the 16 GB download is
-  not started), and the stage-level `config_matches_checkpoint is True` check
-  (so a checkpoint whose live buffer disagrees with its config is refused).
-  Llama-3.1-8B is therefore blocked by the adapter, not by sharding, until a
-  fixed-ladder (`llama3`/YaRN) adapter is written and tested. This is a
-  separate card; it must not be hidden inside the sharding change. A flat
-  `linear` model is blocked by the same conservatism because the flat adapter
-  has no scaling term; the per-layer `linear` path used by Gemma 3 is
+  for a frequency-scaled ladder. The real protection in this spec is the
+  pre-download gate that refuses a flat `rope_type` other than `default`, so
+  the 16 GB download never starts; the single-process extractor separately
+  reads the live ladder and refuses a disagreement. The stage builder rebuilds
+  the rotary ladder from the config before loading weights, so its own
+  `config_matches_checkpoint is True` check is builder consistency, **not**
+  detection of a checkpoint whose non-persistent live buffer disagrees with
+  its config. Llama-3.1-8B is therefore blocked by the adapter, not by
+  sharding, until a fixed-ladder (`llama3`/YaRN) adapter is written and tested.
+  This is a separate card; it must not be hidden inside the sharding change. A
+  flat `linear` model is blocked by the same conservatism because the flat
+  adapter has no scaling term; the per-layer `linear` path used by Gemma 3 is
   supported.
 * **Gated checkpoints.** Gemma 2 2B, Llama 3.1 8B and Gemma 3 4B still need the
   licence accepted on each model page; a token alone is not enough. The

@@ -21,5 +21,9 @@
 # torch is installed from the CPU index above rather than listed below, because
 # pinning it here would make pip resolve the CUDA wheel from PyPI on a machine
 # where the CPU index was not passed on the command line.
+#
+# The layer-pipelined extractor path (tpu_extract.py --shard pipeline) needs
+# transformers >= 5 for its SkipLayer placeholder; the single-process extractor
+# and the rest of real_model.py keep the wider floor below.
 transformers>=4.40
 safetensors>=0.4
